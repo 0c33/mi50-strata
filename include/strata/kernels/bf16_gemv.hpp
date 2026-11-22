@@ -67,4 +67,5 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
 
+void bf16_router906_set(int on);   ///< 2026-11-11 gfx906 builds: the router GEMV kernel on/off for benches (-1: STRATA_ROUTER906)
 }  // namespace strata::kernels

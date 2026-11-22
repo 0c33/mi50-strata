@@ -204,6 +204,53 @@ struct SavedConversation {
     }
 };
 
+// STRATA_PARK_DIR (park_store.hpp): every K/V buffer of an image (all its stages), and the retained K/V.
+template<class Fn> void conversation_park_buffers(const SavedConversation& im, Fn&& fn) {
+    for (const auto& kv : im.kv)
+        for (const ConversationBuffer* b : {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled}) fn(*b);
+    for (const auto& s : im.stage_images) conversation_park_buffers(s, fn);
+}
+template<class Fn> void conversation_park_buffers(const ConversationKvReuse& r, Fn&& fn) {
+    for (const auto& kv : r.kv)
+        for (const ConversationBuffer* b : {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled}) fn(*b);
+    for (const auto& s : r.stages) conversation_park_buffers(s, fn);
+}
+/// STRATA_PARK_SWAP: page out a parked image's checkpoints (ordinary RAM: the GDN running state and its copies).
+inline void conversation_park_swap_checkpoint(const ConversationCheckpoint& c) {
+    park_store::swap_out(c.gdn.data(), c.gdn.capacity());
+    park_store::swap_out(c.ple.data(), c.ple.capacity());
+    park_store::swap_out(c.tails.data(), c.tails.capacity());
+    park_store::swap_out(c.dead.data(), c.dead.capacity());
+    park_store::swap_out(c.block_pos.data(), c.block_pos.capacity());
+    for (const auto& p : c.stage_parts) conversation_park_swap_checkpoint(p);
+}
+inline void conversation_park_swap(const SavedConversation& im) {
+    if (park_store::config().swap == 0) return;
+    conversation_park_swap_checkpoint(im.live);
+    for (const auto& c : im.checkpoints) conversation_park_swap_checkpoint(c);
+    for (const auto& s : im.stage_images) conversation_park_swap(s);
+}
+/// After a park: the image's K/V files written back and marked cold (and its checkpoints swapped out with
+/// STRATA_PARK_SWAP).  No-op without STRATA_PARK_DIR.
+inline void conversation_park_settle(const SavedConversation& im) {
+    if (!park_store::on()) return;
+    conversation_park_buffers(im, [](const ConversationBuffer& b) { b.park_settle(); });
+    if (park_store::config().swap == 1) conversation_park_swap(im);
+}
+inline void conversation_park_pageout(const SavedConversation& im) {
+    if (!park_store::on()) return;
+    conversation_park_buffers(im, [](const ConversationBuffer& b) { b.park_pageout(); });
+}
+inline void conversation_park_prefetch(const SavedConversation& im) {
+    if (!park_store::on()) return;
+    conversation_park_buffers(im, [](const ConversationBuffer& b) { b.park_prefetch(); });
+}
+inline size_t conversation_park_file_bytes(const SavedConversation& im) {
+    size_t n = 0;
+    if (park_store::on()) conversation_park_buffers(im, [&](const ConversationBuffer& b) { n += b.park_file_bytes(); });
+    return n;
+}
+
 /// `c` holds the state `ids` (with `images`) describes, or a continuation of it: its tokens start with `ids` and
 /// its pictures below ids.size() are exactly `images`.  What an idle batch slot holds is then parked already (or
 /// a longer continuation is), so the slot need not park it again before an admission overwrites it.
@@ -406,6 +453,20 @@ public:
     // own allocation, far above glibc's mmap threshold, so dropping an entry returns the whole footprint
     // to the kernel at once - the next admission check reads it back from /proc/meminfo.
     // False when none can go (empty, or only entries that hold a pinned shared prefix are left).
+    /// STRATA_PARK_DIR: drop the RAM copy of every parked conversation's K/V and of the retained K/V (their files keep
+    /// the bytes; nothing is evicted), and page their checkpoints out to swap (STRATA_PARK_SWAP 1/2).  The bytes that
+    /// live in files, 0 without STRATA_PARK_DIR.
+    size_t park_pageout() {
+        if (!park_store::on()) return 0;
+        size_t n = 0;
+        for (const auto& e : entries_) {
+            conversation_park_pageout(e);
+            conversation_park_swap(e);   // STRATA_PARK_SWAP 1/2: their checkpoints to swap, before anything is evicted
+            n += conversation_park_file_bytes(e);
+        }
+        conversation_park_buffers(reuse_, [&](const ConversationBuffer& b) { b.park_pageout(); n += b.park_file_bytes(); });
+        return n;
+    }
     bool evict_oldest() {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {

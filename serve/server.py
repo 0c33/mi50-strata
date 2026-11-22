@@ -1700,6 +1700,18 @@ class StrataEngine:
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
                 keys += f" aux_cpus={int(ac)}"
+            # 2026-11-11 (gfx906): the prompt experts' kernels for this request - bit 0 gcn_skinny, bit 1 gcn_tile (0..3)
+            gk = tune.get("gcn")
+            if isinstance(gk, int) and not isinstance(gk, bool) and 0 <= gk <= 3:
+                keys += f" gcn={gk}"
+            # 2026-11-11: STRATA_CPU_ASYNC for this request (0/1): the verify windows' CPU experts on their own thread
+            ca = tune.get("cpuasync")
+            if isinstance(ca, bool) or (isinstance(ca, (int, float)) and ca in (0, 1)):
+                keys += f" cpuasync={int(ca)}"
+            # 2026-11-11: the Foresight swap space (STRATA_FS_SLOTS) on/off for this request (0/1)
+            fs = tune.get("fs")
+            if isinstance(fs, bool) or (isinstance(fs, (int, float)) and fs in (0, 1)):
+                keys += f" fs={int(fs)}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:

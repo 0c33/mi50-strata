@@ -7667,6 +7667,43 @@ int main(int argc, char** argv) {
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                          (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
+        // STRATA_ARENA_TRIM=n0[,n1...] (2026-11-09, opt-in): the first n_s experts of stage s's ranking - the ones its GPU cache
+        // fills first, and the prompt path only ever borrows a cache's TAIL slots - are laid out at their layers' ends and left
+        // unregistered; once the caches are filled and the loan is known (serve), their RAM goes back to the OS (2x MI50: node
+        // 1's 62.9 GB is the LXC's whole RAM and the engine took 55-57 GB of it).  Every pair is checked against the real
+        // caches before its layer's tail is handed back; one that is not in a never-lent slot keeps that layer whole.
+        if (const char* tv = std::getenv("STRATA_ARENA_TRIM"); tv != nullptr && tv[0] != '\0' && tv[0] != '0') {
+            std::vector<int64_t> want_n;
+            for (const char* q = tv; *q;) {
+                char* e2 = nullptr;
+                const long long v = std::strtoll(q, &e2, 10);
+                if (e2 == q) break;
+                want_n.push_back(std::max<long long>(v, 0));
+                q = *e2 == ',' ? e2 + 1 : e2;
+            }
+            std::vector<std::vector<int32_t>> cut((size_t) g.n_layers);
+            int64_t n_cut = 0;
+            const size_t n_st = multi_gpu ? stages.size() + 1 : 1;
+            for (size_t st = 0; st < n_st && st < want_n.size(); ++st) {
+                const auto& rank = st == 0 ? profile : stages[st - 1]->profile;
+                int64_t k = 0;
+                for (const auto& pr : rank) {
+                    if (k >= want_n[st]) break;
+                    if (pr.first < 0 || pr.first >= g.n_layers || pr.second < 0 || pr.second >= g.n_expert) continue;
+                    cut[(size_t) pr.first].push_back(pr.second);
+                    ++k;
+                }
+                n_cut += k;
+            }
+            if (n_cut > 0 && o.serve && !o.mmap_experts) {
+                std::fprintf(stderr, "strata generate: STRATA_ARENA_TRIM=%s: %lld experts (each stage's hottest) laid out to be "
+                                     "handed back after the GPU caches are filled\n", tv, (long long) n_cut);
+                arena_src.set_trim(std::move(cut));
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_ARENA_TRIM=%s ignored (%s)\n", tv,
+                             n_cut == 0 ? "no expert profile ranking" : "serve mode with the arena only");
+            }
+        }
         const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit,
                                              o.shared_expert_arena);
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
@@ -9674,7 +9711,8 @@ int main(int argc, char** argv) {
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const uint64_t b = lay.blob_bytes(l);
                 total += b;
-                if (srcp->pinned(l, e)) pinned += b;
+                // STRATA_ARENA_TRIM: a trimmed expert is VRAM-held and never streamed - its unpinned bytes say nothing about the stream
+                if (srcp->pinned(l, e) || (srcp == &arena_src && arena_src.trim_member(l, e))) pinned += b;
             }
         double share = total ? (double) pinned / (double) total : 1.0;
         if (const char* t = std::getenv("STRATA_TEST_PINNED_SHARE")) share = std::atof(t);   // tests: the Windows-like ring rule
@@ -11110,6 +11148,21 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         }
+        // STRATA_ARENA_TRIM: the caches are filled and the loan is known - hand back the RAM of the trimmed experts, every one
+        // of which must sit in a slot the prompt path never borrows (a layer with one that does not keeps its tail)
+        if (arena_src.trim_requested()) {
+            auto never_lent = [&](int64_t l, int64_t e) -> bool {
+                for (const auto& p : pf_parts)
+                    if (l >= p.lb && l < p.le) {
+                        const int32_t sl = p.cache->slot_of(l, e);
+                        return sl != strata::core::kNotResident && (p.first < 0 || sl < p.first);
+                    }
+                const int st = multi_gpu ? stage_of(l) : 0;   // no loan bookkeeping: the prompt path has its own buffers
+                const int32_t sl = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                return sl != strata::core::kNotResident;
+            };
+            arena_src.release_trimmed(never_lent);
+        }
         rss_probe("the prompt path set up");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
         // THE CHUNK STEPS DOWN INSTEAD OF EXITING.  A split's stage caches are sized after the arena is registered, and
@@ -11954,6 +12007,10 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        // STRATA_PARK_DIR: probe the directory now (one line either way), not at the first park
+        if (strata::core::park_store::on())
+            std::fprintf(stderr, "strata serve: conversation cache: %lld MiB budget, %lld slots, K/V in files\n",
+                         (long long) o.conversation_cache_mib, (long long) o.conversation_cache_slots);
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -12181,7 +12238,22 @@ int main(int argc, char** argv) {
             try {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 const size_t retained = reuse.bytes() + stage_retained;
-                const size_t additional = estimate > retained ? estimate - retained : 0;
+                size_t additional = estimate > retained ? estimate - retained : 0;
+                // STRATA_PARK_DIR (park_store.hpp): the K/V goes to files, so the RAM this park needs is about its
+                // checkpoints (the GDN running state: the image's live copy, about one checkpoint per stage, plus the
+                // checkpoints themselves) and 64 MiB of slack - the budget above still counts every byte
+                const bool park_disk = strata::core::park_store::on();
+                if (park_disk) {
+                    size_t ram = size_t(64) << 20, one = 0;
+                    for (const auto& c : view.checkpoints) { ram += c.bytes(); one = std::max(one, c.bytes()); }
+                    for (size_t k = 0; k < n_st; ++k) {
+                        size_t one_k = 0;
+                        for (const auto& c : cs.parts[k]) { ram += c.bytes(); one_k = std::max(one_k, c.bytes()); }
+                        ram += one_k;
+                    }
+                    ram += one;
+                    additional = std::min(additional, ram);
+                }
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
                 // above only balanced the cache's own budget, so a full cache leaves this one short even
                 // though every parked conversation could give its RAM back - and refusing here throws
@@ -12199,9 +12271,23 @@ int main(int argc, char** argv) {
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
-                while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
-                       conversations.evict_oldest())
-                    ++evicted;
+                bool paged_out = false;
+                while (!admit()) {
+                    // STRATA_PARK_DIR: first drop the parked conversations' RAM copies (their files keep them)
+                    if (park_disk && !paged_out) {
+                        paged_out = true;
+                        const size_t in_files = conversations.park_pageout();
+                        std::fprintf(stderr, "strata serve: conversation cache: RAM short, dropped the RAM copy of the "
+                                             "parked K/V (%zu MiB in files)%s before evicting\n", in_files >> 20,
+                                     strata::core::park_store::config().swap ? " and paged their checkpoints out to swap" : "");
+                        continue;
+                    }
+                    if (conversations.size() > 0 && evicted < conversations.slots() && conversations.evict_oldest()) {
+                        ++evicted;
+                        continue;
+                    }
+                    break;
+                }
                 if (!admit()) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
@@ -12250,7 +12336,22 @@ int main(int argc, char** argv) {
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
-                const auto mem_after = strata::core::sample_host_memory();
+                // STRATA_PARK_DIR: the image's K/V files written back and marked cold (+ STRATA_PARK_SWAP)
+                const auto t_settle = Clock::now();
+                if (park_disk) strata::core::conversation_park_settle(image);
+                auto mem_after = strata::core::sample_host_memory();
+                if (park_disk && !strata::core::conversation_memory_admit(
+                        mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
+                    conversations.park_pageout();
+                    strata::core::conversation_park_pageout(image);
+                    mem_after = strata::core::sample_host_memory();
+                }
+                if (park_disk)
+                    std::fprintf(stderr, "strata serve: conversation cache: %zu MiB of K/V in files, written back in "
+                                         "%.1f ms (files hold %llu MiB)\n",
+                                 strata::core::conversation_park_file_bytes(image) >> 20,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t_settle).count(),
+                                 (unsigned long long) (strata::core::park_store::file_bytes() >> 20));
                 if (!strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
@@ -13062,7 +13163,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    else if (!arena_src.trim_locked(l, e)) vict.emplace_back(u[e], e);   // trim v2: a handed-back expert stays in VRAM
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -13344,7 +13445,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = a_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    else if (!arena_src.trim_locked(l, e)) vict.emplace_back(u[e], e);   // trim v2: a handed-back expert stays in VRAM
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -15741,6 +15842,9 @@ int main(int argc, char** argv) {
             std::string req_draft;   // draft=mtp|dflash2 (--draft auto): which drafter this request uses
             bool req_min_p_set = false;
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
+            int req_cpuasync = -1;    // cpuasync=0/1 (2026-11-11): STRATA_CPU_ASYNC for this request; -1 = the start-up switch
+            int req_fs = -1;          // fs=0/1 (2026-11-11): the Foresight swap space for this request; -1 = on (when it exists)
+            int req_gcn = -1;         // gcn=<bits> (2026-11-11, gfx906): bit 0 gcn_skinny, bit 1 gcn_tile; -1 = the start-up switches
             int req_aux_cpus = -1;   // aux_cpus=0|1: --aux-cpus for this request (-1 = the start-up value)
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash),
             // in prompt order.  With them the conversation cache matches a picture by its key and grid, not by its
@@ -15790,6 +15894,9 @@ int main(int argc, char** argv) {
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
+                    else if (key == "gcn") req_gcn = std::atoi(tok.c_str() + eq + 1);   // gfx906 expert kernels for this request
+                    else if (key == "cpuasync") req_cpuasync = std::atoi(tok.c_str() + eq + 1);   // the CPU experts' worker thread
+                    else if (key == "fs") req_fs = std::atoi(tok.c_str() + eq + 1);   // the Foresight swap space
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "img_keys") {
                         req_img_keys.clear();
@@ -15807,6 +15914,9 @@ int main(int argc, char** argv) {
                 }
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
+            strata::prefill::mmq::set_gcn_request(req_gcn);          // (the same)
+            strata::core::set_cpu_async_request(req_cpuasync);      // (the same)
+            strata::core::set_fs_request(req_fs);                   // (the same)
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;
@@ -16469,6 +16579,7 @@ int main(int argc, char** argv) {
             }
             if (incoming) {
                 const auto t0 = Clock::now();
+                strata::core::conversation_park_prefetch(*incoming);   // STRATA_PARK_DIR: start reading the files back
                 if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
                         use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
                     strata::core::ConversationRestore::restored) {
@@ -16488,6 +16599,10 @@ int main(int argc, char** argv) {
                     }
                     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
                 }
+                // STRATA_PARK_DIR: what the restore read back is retained for the next park: cold, first to go
+                strata::core::conversation_park_buffers(*incoming, [](const strata::core::ConversationBuffer& b) {
+                    b.park_cold();
+                });
                 if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
                     uint64_t draft_hash = 0;
                     const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
@@ -20600,7 +20715,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    else if (!arena_src.trim_locked(l, e)) vict.emplace_back(u[e], e);   // trim v2: a handed-back expert stays in VRAM
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });

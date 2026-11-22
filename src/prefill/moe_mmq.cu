@@ -9,6 +9,9 @@
 #if defined(STRATA_MMQ_TAB) && !defined(__HIPCC__)
 #include "moe_mmq_tab.hpp"   // declarations only: the tab kernels live in the per-type mmq-tab-*.cu TUs
 #endif
+#if defined(GGML_USE_HIP) && defined(STRATA_HIP_GFX906)
+#include "gcn_tile_launch.cuh"   // 2026-11-09: gfx906's own mul_mat_q for the prompt experts (opt-in STRATA_GCN_TILE)
+#endif
 #include "strata/prefill/moe_iq4_w4a8.hpp"
 
 #include "strata/prefill/mmq_kq_abi.hpp"
@@ -304,6 +307,11 @@ void quantize_nvfp4_w4a4(const float* x, const int32_t* ids, void* xq, float* ys
                          int64_t ld, int64_t rows, int64_t padded, cudaStream_t s);
 
 bool built() { return true; }
+#if defined(GGML_USE_HIP) && defined(STRATA_HIP_GFX906)
+void set_gcn_request(int bits) { gcn_tile::g_request.store(bits < 0 ? -1 : (bits & 3), std::memory_order_relaxed); }
+#else
+void set_gcn_request(int) {}
+#endif
 
 Nvfp4Mode nvfp4_mode() {
     static const Nvfp4Mode m = [] {
@@ -511,6 +519,25 @@ void Context::run(const Product& p, void* stream) {
         ck(cudaGetLastError(), "mul_mat_q (pointer table)");
         return;
     }
+#if defined(GGML_USE_HIP) && defined(STRATA_HIP_GFX906)
+    // STRATA_GCN_SKINNY / STRATA_GCN_TILE (opt-in): the product on gfx906's own kernels where they take it (Vega 20; few
+    // columns per expert: gcn_skinny, many: gcn_tile); MMQ otherwise, as before
+    {
+        bool took = false;
+        switch (t) {
+            case GGML_TYPE_IQ3_S: took = gcn_tile::launch_skinny_if<GGML_TYPE_IQ3_S>(a, s) || gcn_tile::launch_if<GGML_TYPE_IQ3_S>(a, s); break;
+            case GGML_TYPE_IQ2_S: took = gcn_tile::launch_skinny_if<GGML_TYPE_IQ2_S>(a, s) || gcn_tile::launch_if<GGML_TYPE_IQ2_S>(a, s); break;
+            case GGML_TYPE_IQ3_XXS: took = gcn_tile::launch_skinny_if<GGML_TYPE_IQ3_XXS>(a, s) || gcn_tile::launch_if<GGML_TYPE_IQ3_XXS>(a, s); break;
+            case GGML_TYPE_IQ4_NL: took = gcn_tile::launch_skinny_if<GGML_TYPE_IQ4_NL>(a, s) || gcn_tile::launch_if<GGML_TYPE_IQ4_NL>(a, s); break;
+            case GGML_TYPE_Q2_0: took = gcn_tile::launch_skinny_if<GGML_TYPE_Q2_0>(a, s) || gcn_tile::launch_if<GGML_TYPE_Q2_0>(a, s); break;
+            default: break;
+        }
+        if (took) {
+            ck(cudaGetLastError(), "gcn_tile mul_mat_q");
+            return;
+        }
+    }
+#endif
     switch (t) {
 #ifdef STRATA_ORCA_Q4KS_MMQ
         case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0>(ctx, a, s); break;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/core/park_store.hpp"
 #include "strata/core/progress.hpp"
 
 #include <algorithm>
@@ -81,7 +82,8 @@ public:
                 const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
                 Segment segment;
                 segment.reserve(segment_capacity(count, previous, growing, held));
-                if (value) segment.resize(count, *value);
+                // STRATA_PARK_DIR: a fresh file mapping already reads as zeros (fallocate), so no zero fill
+                if (value && !(*value == 0 && park_store::zero_filled_fresh(segment.data()))) segment.resize(count, *value);
                 else segment.resize(count);
                 segments_.push_back(std::move(segment));
                 size_ += count;
@@ -114,6 +116,19 @@ public:
             return true;
         });
     }
+    // STRATA_PARK_DIR (park_store.hpp): the segments that are file mappings.  settle / pageout / cold: written back
+    // and dropped from RAM (after a park, on a RAM shortage, after a restore); prefetch: read back in (before a
+    // restore).  park_file_bytes: what lives in files.
+    void park_settle() const { for_each_file([](void* p, size_t n, int fd) { park_store::settle(p, n, fd); }); }
+    void park_pageout() const { park_settle(); }
+    void park_cold() const { park_settle(); }
+    void park_prefetch() const { for_each_file([](void*, size_t, int fd) { park_store::prefetch(fd); }); }
+    size_t park_file_bytes() const {
+        size_t n = 0;
+        for_each_file([&](void*, size_t len, int) { n += len; });
+        return n;
+    }
+
     bool operator==(const ConversationBuffer& other) const {
         if (size_ != other.size_) return false;
         size_t a = 0, b = 0, x = 0, y = 0;
@@ -131,10 +146,17 @@ public:
 
 private:
     // value-initializes only when asked (resize's explicit fill value): resize_for_overwrite leaves the bytes alone
+    // ...and takes its storage from park_store (a file mapping with STRATA_PARK_DIR, ordinary memory otherwise)
     template<class T> struct DefaultInit : std::allocator<T> {
+        using value_type = T;
         template<class U> struct rebind { using other = DefaultInit<U>; };
         DefaultInit() = default;
         template<class U> DefaultInit(const DefaultInit<U>&) noexcept {}
+        T* allocate(size_t n) {
+            if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
+            return static_cast<T*>(park_store::allocate(n * sizeof(T)));
+        }
+        void deallocate(T* p, size_t n) noexcept { park_store::deallocate(p, n * sizeof(T)); }
         template<class U> void construct(U* p) { ::new ((void*) p) U; }
         template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
     };
@@ -170,6 +192,16 @@ private:
             begin = end;
         }
         return count == 0;
+    }
+    template<class Fn> void for_each_file(Fn fn) const {
+        if (!park_store::on()) return;
+        for (const auto& segment : segments_) {
+            uintptr_t start = 0;
+            size_t len = 0;
+            int fd = -1;
+            if (segment.capacity() && park_store::find(segment.data(), &start, &len, &fd))
+                fn(reinterpret_cast<void*>(start), len, fd);
+        }
     }
     std::vector<Segment> segments_;
     size_t size_ = 0;

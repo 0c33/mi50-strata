@@ -242,6 +242,10 @@ struct GrMulti {
     int T;
 };
 
+#if defined(STRATA_HIP_GFX906)
+#include "gr906.cuh"   // 2026-11-11: the read in two launches over the whole card (STRATA_GR906=1)
+#endif
+
 
 // S26 STRATA_QFUSE=1: the q8_1 image of `mixed`, written by the up kernels below. A q8_1 block is 32 columns and an
 // up block owns UPM_COLS = 16, so the second of the two blocks that own a 32-column group (a per-group counter,
@@ -2638,6 +2642,14 @@ static bool gr_fast() {
 int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
+// STRATA_GR906 (2026-11-11, gfx906 builds): the hyper-connection read in gr906.cuh's two launches; fused_gr_set_906 (the bench)
+int g_gr906 = -1;
+void fused_gr_set_906(int on) { g_gr906 = on; }
+[[maybe_unused]] static bool gr906_on() {
+    if (g_gr906 >= 0) return g_gr906 != 0;
+    static const bool on = [] { const char* v = std::getenv("STRATA_GR906"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
 
 // STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
 // read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  0.2.7: ON by default on a compute capability 12.0
@@ -2835,6 +2847,17 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_HIP_GFX906)
+    if (gr906_on() && !q8 && a[0].s_down == nullptr && a[0].q8_down == nullptr && a[0].w_down != nullptr) {
+        gr906::launch(m, xn_scratch, st, stamp_buf, stamp_i0, g_gr906 >= 2 ? g_gr906 : 0);   // partials in the xn scratch
+        const cudaError_t e9 = cudaGetLastError();
+        if (e9 != cudaSuccess) {
+            std::fprintf(stderr, "fused_gr_read_multi gr906: %s\n", cudaGetErrorString(e9));
+            std::exit(1);
+        }
+        return false;
+    }
+#endif
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();

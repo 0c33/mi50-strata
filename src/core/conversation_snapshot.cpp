@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -255,9 +256,62 @@ bool park_trace_on() {
     return on;
 }
 
+// STRATA_PARK_DIR (park_store.hpp): a copy from or to a file-backed ConversationBuffer segment goes through a pinned
+// 4 MiB piece per device - pwrite / pread on the file side (no page faults), the runtime's copy on the other - so the
+// GPU runtime never pins file pages on the fly (GPU_PINNED_MIN_XFER_SIZE would make it try).  Each piece's runtime
+// copy beats the watchdog.
+bool park_bounce(void* dst, const void* src, size_t n, bool dst_file, bool src_file, std::string& error) {
+    constexpr size_t kPiece = size_t(4) << 20;
+    if (dst_file && src_file) {   // file to file (no device memory on either side)
+        for (size_t o = 0; o < n; o += kPiece) {
+            const size_t m = std::min(kPiece, n - o);
+            std::memcpy(static_cast<uint8_t*>(dst) + o, static_cast<const uint8_t*>(src) + o, m);
+            progress_beat();
+        }
+        return true;
+    }
+    static std::mutex mu;
+    static void* pieces[64] = {};
+    std::lock_guard<std::mutex> lock(mu);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    if (!pieces[dev] && cudaMallocHost(&pieces[dev], kPiece) != cudaSuccess) {
+        pieces[dev] = nullptr;
+        error = "conversation snapshot: no pinned piece for a parked file";
+        return false;
+    }
+    uint8_t* b = static_cast<uint8_t*>(pieces[dev]);
+    for (size_t o = 0; o < n; o += kPiece) {
+        const size_t m = std::min(kPiece, n - o);
+        cudaError_t e = cudaSuccess;
+        if (src_file) {   // a restore: pread from the parked file, then the runtime's copy out of the pinned piece
+            if (!park_store::read_at(b, static_cast<const uint8_t*>(src) + o, m)) {
+                error = std::string("conversation snapshot: reading a parked file failed: ") + std::strerror(errno);
+                return false;
+            }
+            e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(dst) + o, b, m);
+        } else {          // a park: the runtime's copy into the pinned piece, then pwrite into the parked file
+            e = conversation_detail::copy_nonblocking(b, static_cast<const uint8_t*>(src) + o, m);
+            if (e == cudaSuccess && !park_store::write_at(static_cast<uint8_t*>(dst) + o, b, m)) {
+                error = std::string("conversation snapshot: writing a parked file failed: ") + std::strerror(errno);
+                return false;
+            }
+        }
+        if (e != cudaSuccess) {
+            error = std::string("conversation snapshot copy (parked file): ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
+    if (park_store::on()) {
+        const bool dst_file = park_store::find(dst), src_file = park_store::find(src);
+        if (dst_file || src_file) return park_bounce(dst, src, n, dst_file, src_file, error);
+    }
     // Default handles both device allocations and device-mapped host pool aliases.
     const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n);
     if (e == cudaSuccess) return true;

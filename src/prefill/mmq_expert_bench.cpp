@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace mmq = strata::prefill::mmq;
@@ -112,14 +113,32 @@ int main(int argc, char** argv) {
     const char* mode = std::getenv("STRATA_PREFILL_NVFP4");
     std::printf("mmq_expert_bench: mode %s (FP4 activations: %s), 16 experts a launch, medians of 25\n",
                 mode ? mode : "w4a8", mmq::fp4_activations(GGML_TYPE_NVFP4) ? "yes" : "no");
+    // 2026-11-09 (2x MI50): the Flash-Next IQ3_S pack's expert formats too; BENCH_CASES=a,b,... picks cases by name prefix
     const Case cases[] = {{"nvfp4 gate/up", GGML_TYPE_NVFP4, 1280, 2560},
                           {"nvfp4 down", GGML_TYPE_NVFP4, 2560, 640},
                           {"q8_0 down", GGML_TYPE_Q8_0, 2560, 640},
                           {"iq3_s gate/up", GGML_TYPE_IQ3_S, 1280, 2560},
-                          {"iq4_nl down", GGML_TYPE_IQ4_NL, 2560, 640}};
+                          {"iq4_nl down", GGML_TYPE_IQ4_NL, 2560, 640},
+                          {"iq2_s gate/up", GGML_TYPE_IQ2_S, 1280, 2560},
+                          {"iq3_xxs gate/up", GGML_TYPE_IQ3_XXS, 1280, 2560},
+                          {"q2_0 down", GGML_TYPE_Q2_0, 2560, 640}};
+    const char* pick = std::getenv("BENCH_CASES");
+    auto wanted = [pick](const char* name) {
+        if (pick == nullptr || pick[0] == '\0') return true;
+        std::string list(pick), n(name);
+        size_t b = 0;
+        for (;;) {
+            const size_t e = list.find(',', b);
+            const std::string item = list.substr(b, e == std::string::npos ? std::string::npos : e - b);
+            if (!item.empty() && n.compare(0, item.size(), item) == 0) return true;
+            if (e == std::string::npos) return false;
+            b = e + 1;
+        }
+    };
     std::mt19937 rng(7);
     for (int R : Rs)
         for (const Case& c : cases) {
+            if (!wanted(c.name)) continue;
             float ms = 0;
             const double tops = run_case(c, R, rng, &ms);
             std::printf("  R %4d  %-14s %8.3f ms  %7.1f TOPS\n", R, c.name, ms, tops);

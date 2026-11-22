@@ -142,6 +142,7 @@ bool tab_fits(int, int64_t) { return false; }
 size_t overread_bytes(int, int64_t) { return 0; }
 bool whole_tiles(int, int64_t, int) { return false; }
 int direct_mode() { return 0; }
+void set_gcn_request(int) {}
 size_t direct_slot_guard() { return 0; }
 void prep_group(const GuardTab&, size_t, void*, void*, size_t, void*) {}
 }  // namespace strata::prefill::mmq
@@ -2844,6 +2845,14 @@ int64_t Prefill::plan_chunk(int64_t n) const {
     const double pipe = pipe_value();
     const int stages = stage_count();
     if (pipe <= 0.0 || hand_in_ != nullptr || stages < 2) return 0;
+    // K2-lite (2026-11-08, 2x MI50): STRATA_PREFILL_PIPE_MAX_N=N keeps reads longer than N tokens on the buffers'
+    // chunks.  Measured there: a b/a of 512-1024 reads 4k +5-9% and 16k +8-18% faster but 32k 6-30% slower (smaller
+    // chunks cost more than the overlap they buy on long prompts).  Unset/0: no limit (upstream behaviour).
+    static const int64_t max_n = [] {
+        const char* v = std::getenv("STRATA_PREFILL_PIPE_MAX_N");
+        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : 0;
+    }();
+    if (max_n > 0 && n > max_n) return 0;
     return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
 }
 void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
@@ -3381,6 +3390,46 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
+    // STRATA_PREFILL_EDGE=head,tail (2026-11-09, 2x MI50; unset = as before): the first stage cuts a prompt longer than one
+    // chunk into C-token chunks except a first chunk of `head` tokens and a last one of `tail` (0: that edge as before).  A
+    // two-stage pipeline's fill is its first chunk on the first GPU and its drain the last chunk on the second (a 32K read
+    // on 2x MI50: ~13 s of 78 with 8192-token chunks); Johnson's rule for the two-machine flow shop puts the small chunk
+    // last when the first stage is the slower one per token, first when the second is.  The rows are the same: the chunks
+    // only cut the prompt at other places (the K/V, GDN and PLE state run on across them).
+    std::vector<int64_t> cut;   // the chunks' starts, then n
+    {
+        static const std::pair<int64_t, int64_t> edge = [] {
+            const char* v = std::getenv("STRATA_PREFILL_EDGE");
+            long long h = 0, t = 0;
+            if (v != nullptr && std::sscanf(v, "%lld,%lld", &h, &t) >= 1)
+                std::fprintf(stderr, "strata prefill: STRATA_PREFILL_EDGE=%s: first chunk %lld, last chunk %lld tokens (0: as before)\n",
+                             v, h, t);
+            return std::make_pair<int64_t, int64_t>(std::max<long long>(h, 0), std::max<long long>(t, 0));
+        }();
+        // only the buffers' chunk (a long prompt): a --prefill-pipe plan already sizes its own chunks
+        const bool edged = hand_in_ == nullptr && forced == 0 && planned_C == 0 && n > C &&
+                           (edge.first > 0 || edge.second > 0);
+        const int64_t head = edged && edge.first < C ? edge.first : 0, tail = edged && edge.second < C ? edge.second : 0;
+        int64_t c = 0;
+        cut.push_back(0);
+        if (head > 0 && n - head >= std::max<int64_t>(head, 256)) { c = head; cut.push_back(c); }
+        while (n - c > C + tail) { c += C; cut.push_back(c); }
+        const int64_t rem = n - c;
+        // the last two: [rem - tail, tail] when rem passes one chunk; a shorter rest is halved (no chunk below 256 tokens)
+        if (tail > 0 && (rem > C || rem >= tail + 512)) { c = n - (rem > C ? tail : std::min(tail, rem / 2)); cut.push_back(c); }
+        cut.push_back(n);
+        if (edged && (head > 0 || tail > 0) && std::getenv("STRATA_TRACE")) {
+            std::string sz;
+            for (size_t i = 0; i + 1 < cut.size(); ++i) sz += (i ? "," : "") + std::to_string((long long) (cut[i + 1] - cut[i]));
+            std::fprintf(stderr, "strata prefill: %lld tokens in chunks %s\n", (long long) n, sz.c_str());
+        }
+    }
+    // the chunk starting at c0 (a start in `cut`): its length
+    auto chunk_at = [&cut, n, C](int64_t c0) -> int64_t {
+        if (cut.size() <= 2) return std::min(C, n - c0);
+        const auto it = std::upper_bound(cut.begin(), cut.end(), c0);
+        return it == cut.end() ? 0 : *it - c0;
+    };
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
     // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
     const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
@@ -3417,8 +3466,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(C, n - c0);
+    auto ple_gather = [&m, &ss, tokens, prev0, &chunk_at](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = chunk_at(c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -3461,7 +3510,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
-    for (int64_t c0 = 0; c0 < n; c0 += C) {
+    for (int64_t c0 = 0; c0 < n; c0 += chunk_at(c0)) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -3478,7 +3527,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-        const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const int64_t T = chunk_at(c0), p0 = pos0 + c0;
         // STRATA_KVA: this chunk is approximated in the layers at and after the split when its last position is
         // before the request's full-computation suffix; a chunk in the suffix runs the ordinary path everywhere.
         const bool kva_approx = kva_run && (p0 + T <= kva_frontier);
@@ -3637,13 +3686,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             }
-            if (c0 + C < n) {
+            if (c0 + T < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + T, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
                 });
@@ -3896,6 +3945,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (auto& r : rec_of) r.store(-1, std::memory_order_relaxed);
         std::atomic<size_t> a_rec{0};   // 1 + the last entry whose copied event is recorded
         int64_t iss_waits = 0, iss_dedup = 0;
+        // STRATA_PREFILL_COPY_BATCH=K (opt-in, 2026-11-09, 2x MI50): the expert copies are per-copy bound there (1.86 MB blobs at
+        // 4-7 GB/s of a 12 GB/s link), so the threaded issuer sends up to K entries in a row - pinned blobs of one layer, evenly
+        // spaced in RAM, into ring slots side by side in one allocation, each free now - as ONE 2D copy (k rows of the blob at
+        // the ring's pitch).  The same bytes into the same slots; every slot's release wait and copied event as before.  Not
+        // with the sparse copied events or the wait dedupe (both off by default).
+        static const int copy_batch = [] {
+            const char* v = std::getenv("STRATA_PREFILL_COPY_BATCH");
+            return v != nullptr ? std::max(1, std::min(64, std::atoi(v))) : 1;
+        }();
+        int64_t iss_batches = 0, iss_batched = 0;
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
@@ -3965,6 +4024,44 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         prev_rel = rel;
                     } else {
                         prev_rel = -1;
+                    }
+                    if (copy_batch > 1 && en.job < 0 && en.blob != nullptr && !sparse_copied && !copy_wait_dedupe &&
+                        idx + 1 < seq.size()) {
+                        size_t k = 1;
+                        const size_t free_upto = a_consumed.load(std::memory_order_acquire) + (size_t) m.ring;
+                        const ptrdiff_t pitch = seq[idx + 1].blob != nullptr ? seq[idx + 1].blob - en.blob : 0;
+                        const size_t mb = (size_t) MAXBLOB();
+                        if (pitch >= (ptrdiff_t) bytes && pitch <= 2 * (ptrdiff_t) bytes)
+                            while (k < (size_t) copy_batch && idx + k < seq.size() && idx + k < free_upto &&
+                                   (size_t) sl + k < (size_t) m.ring) {
+                                const StreamEntry& nx = seq[idx + k];
+                                if (nx.job >= 0 || nx.l != en.l || nx.blob != en.blob + (ptrdiff_t) k * pitch ||
+                                    m.stage_dev[sl + (int) k] != m.stage_dev[sl] + k * mb)
+                                    break;
+                                ++k;
+                            }
+                        if (k > 1) {
+                            for (size_t j = 1; j < k; ++j) {   // the other slots' release waits (slot sl's is above)
+                                const int sj = sl + (int) j;
+                                if (m.stage_live[sj]) {
+                                    cudaStreamWaitEvent(m.copy, m.used[m.used_of[sj]], 0);
+                                    ++iss_waits;
+                                }
+                            }
+                            cudaMemcpy2DAsync(m.stage_dev[sl], mb, en.blob, (size_t) pitch, bytes, k, cudaMemcpyHostToDevice, m.copy);
+                            for (size_t j = 0; j < k; ++j) {
+                                cudaEventRecord(m.copied[sl + (int) j], m.copy);
+                                m.stage_live[sl + (int) j] = true;
+                            }
+                            iss_dma += (int64_t) k;
+                            iss_streamed += (int64_t) k;
+                            ++iss_batches;
+                            iss_batched += (int64_t) k;
+                            iss_ms += ms_since(th);
+                            a_issued.store(idx + k, std::memory_order_release);
+                            idx += k - 1;
+                            continue;
+                        }
                     }
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -6248,6 +6345,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (copy_wait_dedupe && pt.on)
                 std::fprintf(stderr, "strata prefill copies: %lld slot waits, %lld skipped as the same release event\n",
                              (long long) iss_waits, (long long) iss_dedup);
+            if (copy_batch > 1) {
+                static int said_batch = 0;
+                if (said_batch < 6) {
+                    ++said_batch;
+                    std::fprintf(stderr, "strata prefill copies: STRATA_PREFILL_COPY_BATCH=%d: %lld of %lld streamed experts went in "
+                                         "%lld batched copies (chunk from token %lld)\n", copy_batch, (long long) iss_batched,
+                                 (long long) iss_streamed, (long long) iss_batches, (long long) p0);
+                }
+            }
         }
         stats_.tokens += T;
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
