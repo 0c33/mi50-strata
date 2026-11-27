@@ -1987,6 +1987,53 @@ public:
     }
 
     // iHC pre-mix + RMSNorm(nw) of cur = sum_h pre_h x_h  ->  outh (fp16) / outf (fp32, optional); post (4 per token) is produced for nout == 8
+    // Runtime refusal-direction projection: STRATA_HY4_ABLATE (or HY4F_ABLATE) = the directions .bin, int32 header
+    // [NP, HC, K, E] then float32 [NP][HC][K][E]; point l = the streams entering layer l, NP-1 = the head (point < 0).
+    float* abl_dirs = nullptr;
+    int abl_np = 0, abl_k = 0;
+    std::vector<char> abl_live;
+    bool abl_tried = false;
+    void ablate(float* xs, int point, int T) {
+        if (!abl_tried) {
+            abl_tried = true;
+            const char* pth = std::getenv("STRATA_HY4_ABLATE");
+            if (!pth || !*pth) pth = std::getenv("HY4F_ABLATE");
+            if (pth && *pth) {
+                if (FILE* f = std::fopen(pth, "rb")) {
+                    int32_t h[4] = {0, 0, 0, 0};
+                    if (std::fread(h, 4, 4, f) == 4 && h[1] == NHC && h[3] == HID && h[2] >= 1 && h[2] <= 4 && h[0] > 0 && h[0] <= 128) {
+                        const size_t per = (size_t)NHC * h[2] * HID, n = (size_t)h[0] * per;
+                        std::vector<float> buf(n);
+                        if (std::fread(buf.data(), sizeof(float), n, f) == n) {
+                            abl_np = h[0];
+                            abl_k = h[2];
+                            abl_live.assign(abl_np, 0);
+                            for (int l = 0; l < abl_np; ++l)
+                                for (size_t i = 0; i < per; ++i)
+                                    if (buf[(size_t)l * per + i] != 0.0f) { abl_live[l] = 1; break; }
+                            abl_dirs = dalloc<float>(n);
+                            HCK(hipMemcpy(abl_dirs, buf.data(), n * sizeof(float), hipMemcpyHostToDevice));
+                            std::fprintf(stderr, "[hy4] refusal-direction projection on: %s (%d points x %d streams x %d dirs)\n", pth, abl_np, NHC, abl_k);
+                        }
+                    }
+                    std::fclose(f);
+                }
+                if (!abl_dirs) std::fprintf(stderr, "[hy4] WARNING: could not load the refusal directions from %s\n", pth);
+            }
+        }
+        if (!abl_dirs || T <= 0) return;
+        if (point < 0) point = abl_np - 1;
+        if (point >= abl_np || !abl_live[point]) return;
+        const float* d = abl_dirs + (size_t)point * NHC * abl_k * HID;
+        const dim3 gr((unsigned)T, NHC);
+        switch (abl_k) {
+            case 1: hipLaunchKernelGGL(k_hc_ablate<1>, gr, dim3(256), 0, st, xs, d); break;
+            case 2: hipLaunchKernelGGL(k_hc_ablate<2>, gr, dim3(256), 0, st, xs, d); break;
+            case 3: hipLaunchKernelGGL(k_hc_ablate<3>, gr, dim3(256), 0, st, xs, d); break;
+            default: hipLaunchKernelGGL(k_hc_ablate<4>, gr, dim3(256), 0, st, xs, d); break;
+        }
+    }
+
     void hc_pre(const float* xin, const float* hfn, const float* hsc, const float* hbs, const float* nw, int nout, int T, __half* outh, float* outf) {
         if (det_mix) {
             if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
@@ -2097,6 +2144,7 @@ public:
         const float* hfn = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_fn");
         const float* hsc = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_scale");
         const float* hbs = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_base");
+        ablate(x, il, T);   // streams entering layer il (no-op unless STRATA_HY4_ABLATE / HY4F_ABLATE)
         { PS _q(this, "hc_mix"); hc_pre(x, hfn, hsc, hbs, (const float*)tw(L(il) + ".input_layernorm.weight"), 8, T, cur_h, (float*)nullptr); }
         // q + kv_a + linear_gate: fuse into ONE LinMulti launch on decode/verify (T <= 8) when formats match
         const bool fused_attn = lm_ok_m(T) && il < (int)lm_attn.size() && lm_attn[il].d_jobs != nullptr;
@@ -3473,6 +3521,7 @@ public:
         const float* hsc = (const float*)tw("model.hc_head.hc_head_scale");
         const float* hbs = (const float*)tw("model.hc_head.hc_head_base");
         const float* xs = x + (size_t)first * 4 * HID;
+        ablate(x + (size_t)first * 4 * HID, -1, n);   // the streams before the head
         { PS _q(this, "head_hc_mix"); hc_pre(xs, hfn, hsc, hbs, (const float*)tw("model.norm.weight"), 4, n, hfin, (float*)nullptr); }
         const TInfo& lm = ti("lm_head.weight");
         linear_h(st, lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n);

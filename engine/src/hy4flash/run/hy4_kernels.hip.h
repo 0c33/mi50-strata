@@ -257,6 +257,32 @@ __global__ void __launch_bounds__(256) k_f32_gemm(const float* __restrict__ W, c
 }
 
 // ---- cur = sum_h x[h]*pre[h]; then rmsnorm(cur, w) -> fp16 (GEMM input) and optionally fp32
+// STRATA_HY4_ABLATE / HY4F_ABLATE: refusal-direction projection on the hyper-connection streams, the runtime
+// uncensoring of alesha-pro/Hy4-flash-Uncensored-GGUF (tools/abliteration/directions_rt.py).  x: [T][NHC][HID] fp32,
+// the streams entering one layer (or the head); dirs: [NHC][K][HID] fp32, orthonormal per stream.  Grid (T, NHC), 256 thr.
+template <int K>
+__global__ void k_hc_ablate(float* __restrict__ x, const float* __restrict__ dirs) {
+    __shared__ float sh[32];
+    float* v = x + ((size_t)blockIdx.x * NHC + blockIdx.y) * HID;
+    const float* dd = dirs + (size_t)blockIdx.y * K * HID;
+    constexpr int PER = HID / 256;
+    float r[PER];
+#pragma unroll
+    for (int i = 0; i < PER; ++i) r[i] = v[threadIdx.x + i * 256];
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const float* d = dd + (size_t)j * HID;
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < PER; ++i) s += r[i] * d[threadIdx.x + i * 256];
+        s = block_sum(s, sh);
+#pragma unroll
+        for (int i = 0; i < PER; ++i) r[i] -= s * d[threadIdx.x + i * 256];
+    }
+#pragma unroll
+    for (int i = 0; i < PER; ++i) v[threadIdx.x + i * 256] = r[i];
+}
+
 __global__ void k_hc_reduce_norm(const float* __restrict__ x, const float* __restrict__ pre, const float* __restrict__ w, __half* __restrict__ outh, float* __restrict__ outf,
                                  float eps) {
     __shared__ float sh[32];
