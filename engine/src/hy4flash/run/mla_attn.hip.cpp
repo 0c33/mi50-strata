@@ -1043,10 +1043,10 @@ __global__ void __launch_bounds__(128) k_attend_wmma(const __half* __restrict__ 
             lrun[h] = lrun[h] * corr[h] + (s_l[0][r] + s_l[1][r] + s_l[2][r] + s_l[3][r]);
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(HY4_FORCE_MMA_SHFL)
-        const float cc0_0 = __shfl_sync(0xffffffffu, corr[0], r0_v << 2);
-        const float cc0_1 = __shfl_sync(0xffffffffu, corr[1], r0_v << 2);
-        const float cc2_0 = __shfl_sync(0xffffffffu, corr[0], (r0_v + 2) << 2);
-        const float cc2_1 = __shfl_sync(0xffffffffu, corr[1], (r0_v + 2) << 2);
+        const float cc0_0 = __shfl_sync(0xffffffffu, corr[0], r0_v << 2, 32);
+        const float cc0_1 = __shfl_sync(0xffffffffu, corr[1], r0_v << 2, 32);
+        const float cc2_0 = __shfl_sync(0xffffffffu, corr[0], (r0_v + 2) << 2, 32);
+        const float cc2_1 = __shfl_sync(0xffffffffu, corr[1], (r0_v + 2) << 2, 32);
         const float cc0 = qp_m ? cc0_1 : cc0_0;
         const float cc2 = qp_m ? cc2_1 : cc2_0;
 #pragma unroll

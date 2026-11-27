@@ -183,14 +183,14 @@ static __device__ __noinline__ void mma_16816_shfl(float& c0, float& c1, float& 
         const int sa = (g << 2) | kq;
         const int sb0 = (n0 << 2) | kq;
         const int sb1 = (n1 << 2) | kq;
-        const uint32_t ar00 = __shfl_sync(0xffffffffu, a0, sa);
-        const uint32_t ar10 = __shfl_sync(0xffffffffu, a1, sa);
-        const uint32_t ar01 = __shfl_sync(0xffffffffu, a2, sa);
-        const uint32_t ar11 = __shfl_sync(0xffffffffu, a3, sa);
-        const uint32_t bc00 = __shfl_sync(0xffffffffu, b0, sb0);
-        const uint32_t bc01 = __shfl_sync(0xffffffffu, b1, sb0);
-        const uint32_t bc10 = __shfl_sync(0xffffffffu, b0, sb1);
-        const uint32_t bc11 = __shfl_sync(0xffffffffu, b1, sb1);
+        const uint32_t ar00 = __shfl_sync(0xffffffffu, a0, sa, 32);
+        const uint32_t ar10 = __shfl_sync(0xffffffffu, a1, sa, 32);
+        const uint32_t ar01 = __shfl_sync(0xffffffffu, a2, sa, 32);
+        const uint32_t ar11 = __shfl_sync(0xffffffffu, a3, sa, 32);
+        const uint32_t bc00 = __shfl_sync(0xffffffffu, b0, sb0, 32);
+        const uint32_t bc01 = __shfl_sync(0xffffffffu, b1, sb0, 32);
+        const uint32_t bc10 = __shfl_sync(0xffffffffu, b0, sb1, 32);
+        const uint32_t bc11 = __shfl_sync(0xffffffffu, b1, sb1, 32);
         c0 = h2_dot_f32(ar00, bc00, h2_dot_f32(ar01, bc01, c0));
         c1 = h2_dot_f32(ar00, bc10, h2_dot_f32(ar01, bc11, c1));
         c2 = h2_dot_f32(ar10, bc00, h2_dot_f32(ar11, bc01, c2));
@@ -218,10 +218,10 @@ __device__ __forceinline__ void sm70_d8_to_fv8(const float (&d)[8], float (&out)
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int src = base | (qps[k] << 2);
-        const float t0 = __shfl_sync(0xffffffffu, d[0], src), t1 = __shfl_sync(0xffffffffu, d[1], src);
-        const float t2 = __shfl_sync(0xffffffffu, d[2], src), t3 = __shfl_sync(0xffffffffu, d[3], src);
-        const float t4 = __shfl_sync(0xffffffffu, d[4], src), t5 = __shfl_sync(0xffffffffu, d[5], src);
-        const float t6 = __shfl_sync(0xffffffffu, d[6], src), t7 = __shfl_sync(0xffffffffu, d[7], src);
+        const float t0 = __shfl_sync(0xffffffffu, d[0], src, 32), t1 = __shfl_sync(0xffffffffu, d[1], src, 32);
+        const float t2 = __shfl_sync(0xffffffffu, d[2], src, 32), t3 = __shfl_sync(0xffffffffu, d[3], src, 32);
+        const float t4 = __shfl_sync(0xffffffffu, d[4], src, 32), t5 = __shfl_sync(0xffffffffu, d[5], src, 32);
+        const float t6 = __shfl_sync(0xffffffffu, d[6], src, 32), t7 = __shfl_sync(0xffffffffu, d[7], src, 32);
         const float a0 = r2 ? t2 : t0, a1 = r2 ? t3 : t1;
         const float b0 = r2 ? t6 : t4, b1 = r2 ? t7 : t5;
         out[2 * k]     = c4 ? b0 : a0;
@@ -237,18 +237,18 @@ static __device__ __noinline__ void mma_16816_sm70(float* c, uint32_t a0, uint32
     const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
     const int s0 = (rl << 2) | ((qp & 1) << 1);
     const int s1 = s0 + 1;
-    const uint32_t a0_0 = __shfl_sync(0xffffffffu, a0, s0), a1_0 = __shfl_sync(0xffffffffu, a1, s0);
-    const uint32_t a0_1 = __shfl_sync(0xffffffffu, a0, s1), a1_1 = __shfl_sync(0xffffffffu, a1, s1);
-    const uint32_t a2_0 = __shfl_sync(0xffffffffu, a2, s0), a3_0 = __shfl_sync(0xffffffffu, a3, s0);
-    const uint32_t a2_1 = __shfl_sync(0xffffffffu, a2, s1), a3_1 = __shfl_sync(0xffffffffu, a3, s1);
+    const uint32_t a0_0 = __shfl_sync(0xffffffffu, a0, s0, 32), a1_0 = __shfl_sync(0xffffffffu, a1, s0, 32);
+    const uint32_t a0_1 = __shfl_sync(0xffffffffu, a0, s1, 32), a1_1 = __shfl_sync(0xffffffffu, a1, s1, 32);
+    const uint32_t a2_0 = __shfl_sync(0xffffffffu, a2, s0, 32), a3_0 = __shfl_sync(0xffffffffu, a3, s0, 32);
+    const uint32_t a2_1 = __shfl_sync(0xffffffffu, a2, s1, 32), a3_1 = __shfl_sync(0xffffffffu, a3, s1, 32);
     const uint32_t ra0 = (qp & 2) ? a1_0 : a0_0;
     const uint32_t ra1 = (qp & 2) ? a1_1 : a0_1;
     const uint32_t ra2 = (qp & 2) ? a3_0 : a2_0;
     const uint32_t ra3 = (qp & 2) ? a3_1 : a2_1;
-    const uint32_t rb0 = __shfl_sync(0xffffffffu, b0, s0);
-    const uint32_t rb1 = __shfl_sync(0xffffffffu, b0, s1);
-    const uint32_t rb2 = __shfl_sync(0xffffffffu, b1, s0);
-    const uint32_t rb3 = __shfl_sync(0xffffffffu, b1, s1);
+    const uint32_t rb0 = __shfl_sync(0xffffffffu, b0, s0, 32);
+    const uint32_t rb1 = __shfl_sync(0xffffffffu, b0, s1, 32);
+    const uint32_t rb2 = __shfl_sync(0xffffffffu, b1, s0, 32);
+    const uint32_t rb3 = __shfl_sync(0xffffffffu, b1, s1, 32);
     float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     mma_884(d, ra0, ra1, rb0, rb1);
     mma_884(d, ra2, ra3, rb2, rb3);
@@ -262,10 +262,10 @@ static __device__ __noinline__ void mma_16816_sm70(float* c, uint32_t a0, uint32
     const int g = lane >> 2, q = lane & 3;
     const int src_top = ((g >> 2) << 4) | (((g >> 1) & 1) << 2) | ((q & 1) << 1) | (g & 1);
     const int src_bot = src_top | 8;
-    const float t_x0 = __shfl_sync(0xffffffffu, x0, src_top), t_x1 = __shfl_sync(0xffffffffu, x1, src_top);
-    const float t_y0 = __shfl_sync(0xffffffffu, y0, src_top), t_y1 = __shfl_sync(0xffffffffu, y1, src_top);
-    const float b_x0 = __shfl_sync(0xffffffffu, x0, src_bot), b_x1 = __shfl_sync(0xffffffffu, x1, src_bot);
-    const float b_y0 = __shfl_sync(0xffffffffu, y0, src_bot), b_y1 = __shfl_sync(0xffffffffu, y1, src_bot);
+    const float t_x0 = __shfl_sync(0xffffffffu, x0, src_top, 32), t_x1 = __shfl_sync(0xffffffffu, x1, src_top, 32);
+    const float t_y0 = __shfl_sync(0xffffffffu, y0, src_top, 32), t_y1 = __shfl_sync(0xffffffffu, y1, src_top, 32);
+    const float b_x0 = __shfl_sync(0xffffffffu, x0, src_bot, 32), b_x1 = __shfl_sync(0xffffffffu, x1, src_bot, 32);
+    const float b_y0 = __shfl_sync(0xffffffffu, y0, src_bot, 32), b_y1 = __shfl_sync(0xffffffffu, y1, src_bot, 32);
     c[0] += (q & 2) ? t_y0 : t_x0;
     c[1] += (q & 2) ? t_y1 : t_x1;
     c[2] += (q & 2) ? b_y0 : b_x0;
@@ -315,7 +315,7 @@ __device__ __forceinline__ int32_t dp4a_s8(uint32_t a, uint32_t b, int32_t c) {
 }
 __device__ __forceinline__ const void* shfl_ptr(const void* p, int src) {
     const uint64_t u = (uint64_t)(uintptr_t)p;
-    const uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)u, src), hi = __shfl_sync(0xffffffffu, (uint32_t)(u >> 32), src);
+    const uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)u, src, 32), hi = __shfl_sync(0xffffffffu, (uint32_t)(u >> 32), src, 32);
     return (const void*)(uintptr_t)(((uint64_t)hi << 32) | lo);
 }
 #endif  // HY4_MMA
