@@ -333,7 +333,7 @@ __device__ __forceinline__ const void* shfl_ptr(const void* p, int src) {
 #define HY4_HAS_GRAPHS 1
 #endif
 // RDNA2 (gfx103x) has no WMMA instructions; guard WMMA cleanly and route to custom Wave32 sdot4/fdot2 kernels.
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx906__)  /* gfx906: no WMMA; sdot4/fdot2 like RDNA2 */
 #undef HY4_MMA
 #define HY4_MMA 0
 #ifndef HY4_RDNA2
@@ -404,7 +404,7 @@ inline bool hy4_is_rdna2() {
     if (cached < 0) {
         hipDeviceProp_t dp{};
         if (hipGetDeviceProperties(&dp, 0) == hipSuccess)
-            cached = (std::strncmp(dp.gcnArchName, "gfx10", 5) == 0) ? 1 : 0;
+            cached = (std::strncmp(dp.gcnArchName, "gfx10", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx906", 6) == 0) ? 1 : 0;
         else
             cached = 0;
     }
