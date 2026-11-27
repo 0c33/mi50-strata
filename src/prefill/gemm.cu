@@ -1,8 +1,17 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+// Gemm::native_mmq (opt-in STRATA_DENSE_MMQ=1): the dense projections through llama.cpp's int8 MMQ.  The wave32 HIP
+// build has it with STRATA_PREFILL_MMQ; the gfx906 build always compiles the MMQ sources (strata_mmq).
+#if (defined(STRATA_PREFILL_MMQ) || defined(STRATA_HIP_GFX906)) && defined(__HIPCC__)
+#define STRATA_GEMM_DENSE_MMQ 1
+#endif
+#if defined(STRATA_GEMM_DENSE_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/rp_moe.hpp"   // gfx906: opt-in repacked dense GEMM (STRATA_DENSE_RP=1)
+#endif
+#if defined(__HIPCC__)
+#include "gemm_gfx906.hip.h"   // Strata-GFX906: opt-in v_dot2 FP16 prompt GEMM (STRATA_GFX906_GEMM=1)
 #endif
 
 #ifdef STRATA_USE_HIP
@@ -15,6 +24,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <string>
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 // The HIP compatibility shim maps CUDA shuffle spellings to Strata helpers.
@@ -72,6 +83,27 @@
 
 namespace strata::prefill {
 namespace {
+#if defined(STRATA_GEMM_DENSE_MMQ)
+// STRATA_DENSE_RP=1: the repacked weight and the repacked GEMM's routing tables, grow-only per Gemm.  gemm.hpp is
+// outside this port, so the state lives here (keyed by the Gemm) instead of in new members; ~Gemm calls the release.
+struct DenseRpState {
+    void* ctx = nullptr;
+    void* w = nullptr;
+    size_t w_bytes = 0;
+};
+std::map<const Gemm*, DenseRpState>& dense_rp_states() {
+    static std::map<const Gemm*, DenseRpState> states;
+    return states;
+}
+void dense_rp_release(const Gemm* g) {
+    auto& states = dense_rp_states();
+    const auto it = states.find(g);
+    if (it == states.end()) return;
+    delete static_cast<strata::prefill::rp::Context*>(it->second.ctx);
+    if (it->second.w) (void) cudaFree(it->second.w);
+    states.erase(it);
+}
+#endif
 #if defined(__HIPCC__)
 // STRATA_F16_RANGE (gemm_set_f16_range): the largest |value| and the count beyond 65504 / non-finite, for the BF16
 // weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16 -
@@ -650,9 +682,10 @@ Gemm::~Gemm() {
     for (void* e : side_free_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_GEMM_DENSE_MMQ)
     delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
     if (mmq_buf_) cudaFree(mmq_buf_);
+    dense_rp_release(this);
 #endif
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     delete static_cast<HipLtState*>(hipblaslt_state_);
@@ -1311,7 +1344,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
 
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_GEMM_DENSE_MMQ)
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
                       int64_t ldy) {
     namespace mmq = strata::prefill::mmq;
@@ -1320,7 +1353,9 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         const char* e = std::getenv("STRATA_DENSE_MMQ");
         return e && e[0] == '1';
     }();
-    if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    // A projection opted out by native_proj (STRATA_DENSE_MMQ_SKIP) stays on the FP16 path for this call.
+    if (!enabled || strata::prefill::rp::dense_mmq_optout() || mmq_failed_ || !mmq::built() || !mmq::fits(type, N))
+        return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
@@ -1352,6 +1387,32 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     int32_t* bounds = (int32_t*) ((uint8_t*) mmq_buf_ + bounds_off);
     float* xf = (float*) scratch_;
     auto* ctx = static_cast<mmq::Context*>(mmq_ctx_);
+    // STRATA_DENSE_RP=1: an IQ4_NL (or a dense_supported K-quant) weight repacked once into a grow-only buffer for
+    // mx's repacked GEMM - the same products as MMQ, bitwise on IQ4_NL/Q8_0.  A per-call repack (~0.1 ms of a ~9 ms
+    // 4096-token product) and no resident copy.  Off by default; off builds take the plain MMQ call below.
+    namespace rp = strata::prefill::rp;
+    const bool use_rp = rp::dense_enabled() && rp::dense_supported(type, N, K);
+    DenseRpState& rp_state = dense_rp_states()[this];
+    size_t rp_bytes = 0;
+    if (use_rp) {
+        rp_bytes = rp::matrix_bytes(type, N, K);
+        if (rp_bytes > rp_state.w_bytes) {
+            if (rp_state.w) cudaFree(rp_state.w);
+            if (cudaMalloc(&rp_state.w, rp_bytes) != cudaSuccess) {
+                cudaGetLastError();
+                rp_state.w = nullptr;
+                rp_state.w_bytes = 0;
+                mmq_failed_ = true;
+                return false;
+            }
+            rp_state.w_bytes = rp_bytes;
+        }
+        if (!rp_state.ctx) {
+            rp_state.ctx = new rp::Context();
+            std::fprintf(stderr, "prefill gemm: dense projections through the repacked GEMM (STRATA_DENSE_RP=1)\n");
+        }
+        rp::repack(type, W, mmq::matrix_bytes(type, N, K), rp_state.w, rp_bytes, N, K, 1, stream_);
+    }
 
     for (int64_t r0 = 0; r0 < T; r0 += R) {
         const int64_t rows = (T - r0 < R) ? T - r0 : R;
@@ -1372,7 +1433,13 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         p.max_rows = rows;
         p.dst = Y + r0 * ldy;
         p.ld_dst = ldy;
-        ctx->run(p, stream_);
+        if (use_rp) {
+            p.w = rp_state.w;
+            p.expert_bytes = rp_bytes;
+            static_cast<rp::Context*>(rp_state.ctx)->run(p, stream_);
+        } else {
+            ctx->run(p, stream_);
+        }
     }
     return true;
 }
@@ -1381,8 +1448,16 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #if defined(__HIPCC__)
     const float one = 1.0f, zero = 0.0f;
     bool done = false;
+    // Strata-GFX906: hand-written wave64 v_dot2 GEMM, opt-in and only on gfx906. Y is FP16 with an ldy stride;
+    // widen_rows_f16 below keeps the rest of the path unchanged.
+    if (gfx906gemm::usable(W, X, T, N, K, ldy)) {
+        // Y is float* but holds FP16 in the first N halfs of each row: widen_rows_f16 reads uint16 at stride 2*ldy.
+        gfx906gemm::launch(W, X, reinterpret_cast<uint16_t*>(Y), static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
+                           static_cast<int>(2 * ldy), reinterpret_cast<hipStream_t>(stream_));
+        done = true;
+    }
 #if defined(STRATA_ROCBLAS_AVAILABLE)
-    done = try_rocblas_f16o(rocblas_state_, X, W, Y, T, N, K, ldy);   // the table's kernel for this shape, if any
+    if (!done) done = try_rocblas_f16o(rocblas_state_, X, W, Y, T, N, K, ldy);   // the table's kernel for this shape, if any
 #endif
     if (!done) {
         ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &one, W,
@@ -1453,7 +1528,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
     }
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_GEMM_DENSE_MMQ)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #ifndef STRATA_USE_HIP

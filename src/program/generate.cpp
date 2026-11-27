@@ -11904,7 +11904,10 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(v.device());
                     if (!v.capture_all(e)) return false;
                 }
-            if (!mtp.prepare_prefill(e)) return false;
+            // PR #5361: reserve the drafter's real pipelined prefill size up front. The pipelined read hands it 5
+            // rows while prepare_prefill only sized for max_t; the first larger window then grew records while the
+            // device waited on the host doorbell. Same tokens, no stall.
+            if (!mtp.reserve_prefill(o.spec, e)) return false;
             if (o.pipeline_windows >= 2 && pl_snap_ok && !mtp.prepare_chain(e)) return false;
             const strata::core::OnDevice on(mtp.device());
             for (cudaEvent_t& ev : pl_mtp_ev)
@@ -16849,6 +16852,15 @@ int main(int argc, char** argv) {
                 const char* v = pipe_dbg_env("STRATA_PIPELINE_FORCE_MISS");
                 return v ? std::max(0, std::atoi(v)) : 0;
             }();
+            // STRATA_PIPELINE_PENALTIES=1: a request with repetition penalties (penalty_last_n) decodes on the
+            // pipelined path.  Its verify rows need the penalty history the serial loop stages per window; the
+            // pipeline stages it at each window's LAST-stage launch (the only stage that samples), where `consumed`
+            // is the exact prefix before the window.  Unset is today's serial behavior; the switch file's
+            // `penalties=0|1` sets it per request, so one server can A/B it.
+            int pl_pen = [] {
+                const char* v = std::getenv("STRATA_PIPELINE_PENALTIES");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
             if (static const char* sw = pipe_dbg_env("STRATA_PIPELINE_SWITCH"); sw != nullptr && pipe) {
                 if (std::FILE* f = std::fopen(sw, "r")) {
                     char buf[256] = {};
@@ -16858,9 +16870,10 @@ int main(int argc, char** argv) {
                     if (const char* q = std::strstr(buf, "pw=")) pl_pw = std::max(0, std::min(2, std::atoi(q + 3)));
                     if (const char* q = std::strstr(buf, "theta=")) pl_theta = (float) std::atof(q + 6);
                     if (const char* q = std::strstr(buf, "force_miss=")) pl_force_miss = std::max(0, std::atoi(q + 11));
+                    if (const char* q = std::strstr(buf, "penalties=")) pl_pen = std::atoi(q + 10) != 0;
                     if (const char* q = std::strstr(buf, "short_read=")) req_short_read = std::max(0LL, std::atoll(q + 11));
-                    std::fprintf(stderr, "strata pipeline switch: pw=%d theta=%.3f force_miss=%d short_read=%lld\n", pl_pw,
-                                 pl_theta, pl_force_miss, (long long) req_short_read);
+                    std::fprintf(stderr, "strata pipeline switch: pw=%d theta=%.3f force_miss=%d penalties=%d short_read=%lld\n",
+                                 pl_pw, pl_theta, pl_force_miss, pl_pen, (long long) req_short_read);
                 }
             }
             // --pipeline-windows: tokens [a, b) through the windows with the stages overlapped.  The tokens are known,
@@ -18135,6 +18148,7 @@ int main(int argc, char** argv) {
             std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
             strata::spec::AdaptiveGate df2_gate;   // STRATA_DF2_GATE=1: this request's calibrated DFlash2 window (spec/window_rule.hpp)
             df2_gate.row_ms = strata::spec::df2_gate_row_ms();
+            strata::spec::AngelGate angel_gate;    // STRATA_ANGEL_GATE=1: the exact D-cut keep rule for native MTP
             // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
             static std::FILE* const df2_trace = [] { const char* tf = std::getenv("STRATA_SPEC_TRACE"); return tf != nullptr && tf[0] != '\0' ? std::fopen(tf, "a") : nullptr; }();
             static const bool trace_nopick = std::getenv("STRATA_SPEC_TRACE_NOPICK") != nullptr;   // the lookup draft is logged but never taken
@@ -18221,6 +18235,26 @@ int main(int argc, char** argv) {
             // last token, which joins the window as the fed-back head `x`.
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
+            // STRATA_DUMP_HIST=<file> (test hook): append every staged penalty-history window (its position, size,
+            // the reply tokens the engine held before it, the window tokens and the T*h rows handed to the sampler),
+            // so an offline checker can hold the staged rows against `penalty_rows` for every window of a run -
+            // serial or pipelined, rollbacks included.  Nothing reads it back.
+            static const char* hist_dump = std::getenv("STRATA_DUMP_HIST");
+            auto dump_hist = [&](int64_t dump_p, int dump_T, const int32_t* dump_tok) {
+                if (hist_dump == nullptr || hist_n <= 0) return;
+                static std::FILE* hf = std::fopen(hist_dump, "a");
+                if (hf == nullptr) return;
+                const size_t pn = consumed.size() - pen_gen0;
+                const size_t keep = std::min<size_t>(pn, (size_t) hist_n + 8);
+                std::fprintf(hf, "H %lld %d %zu %d |", (long long) dump_p, dump_T, pn, hist_n);
+                for (size_t i = consumed.size() - keep; i < consumed.size(); ++i) std::fprintf(hf, " %d", (int) consumed[i]);
+                std::fprintf(hf, " |");
+                for (int t = 0; t < dump_T; ++t) std::fprintf(hf, " %d", (int) dump_tok[t]);
+                std::fprintf(hf, " |");
+                for (int t = 0; t < dump_T * hist_n; ++t) std::fprintf(hf, " %d", (int) hist_stage[(size_t) t]);
+                std::fprintf(hf, "\n");
+                std::fflush(hf);
+            };
             const char* finish = "length";
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
@@ -18258,7 +18292,7 @@ int main(int argc, char** argv) {
             bool pl_ran = false;
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
-                                  : hist_n > 0 ? "repetition penalties (penalty_last_n)"
+                                  : hist_n > 0 && !pl_pen ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() ? "coupled draft sampling" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
@@ -18445,6 +18479,13 @@ int main(int argc, char** argv) {
                 };
                 auto pl_apply = [&]() {
                     if (exch_wait) {
+#if defined(__HIPCC__)
+                        // PR #5361: hipHostUnregister waits for windows that still need this host to serve their
+                        // flags. Defer the apply while a verifier is in flight (also avoids the pipeline hang).
+                        if (!pin_live.empty())
+                            for (int st = 0; st < n_stages; ++st)
+                                if (stage_ver_p(st, 0).in_flight() || stage_ver_p(st, 1).in_flight()) return;
+#endif
                         if (stage_passed(exch_ev)) pl_release();
                         return;
                     }
@@ -18734,6 +18775,23 @@ int main(int argc, char** argv) {
                     if (A.finished && !A.s1) {
                         if (chain_kind == 1 && !B.ready) ++pl_late;   // stage 0 idles until the chain has B
                         if (ajob) a_gap(1);   // --adapt-async: stage 1 is idle until this launch
+                        // the penalty-history rows of THIS window, staged exactly where the serial loop stages them
+                        // (its `if (hist_n > 0)` block): A is the only window on the last stage, so the one buffer is
+                        // free, and `consumed` is the exact prefix before A - every earlier verdict was committed and
+                        // A is the window the serial loop would run at this position with these tokens.  A doomed
+                        // speculative window never reaches this point; a re-run window is staged from the corrected
+                        // prefix, so a rollback needs nothing restored here.
+                        if (hist_n > 0) {
+                            strata::kernels::penalty_rows(consumed.data() + pen_gen0,
+                                                          (int64_t) (consumed.size() - pen_gen0), A.tok, A.T,
+                                                          hist_n, hist_stage.data());
+                            const strata::core::OnDevice on_h(hist_dev);
+                            if (cudaMemcpy(d_hist, hist_stage.data(),
+                                           (size_t) A.T * (size_t) hist_n * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice) != cudaSuccess)
+                                return die("the penalty-history upload failed");
+                            dump_hist(A.p, A.T, A.tok);
+                        }
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
                         A.s1 = true;
                         tre("L1", A.seq, A.T);
@@ -18767,6 +18825,7 @@ int main(int argc, char** argv) {
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < max_new && !eos; ++i) {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
+                        if (std::getenv("STRATA_ECHO_IDS") != nullptr) std::fprintf(stderr, "IDS %d\n", (int) outp[(size_t) i]);
                         if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
                         strata::core::progress_beat();
                         ++produced_n;
@@ -19001,7 +19060,16 @@ int main(int argc, char** argv) {
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
-                        if (req_df2 && draft_on && !first_window && strata::spec::df2_gate_on()) T = df2_gate.choose(dprob.data(), S_mtp);
+                        // AngelSpec-style D-cut: request-local survival/cost budgeting. Default-off; for native MTP
+                        // use the same gate behind STRATA_ANGEL_GATE=1 (the verifier and acceptance rule are untouched).
+                        const bool gate_on = (req_df2 && strata::spec::df2_gate_on()) ||
+                                             (use_mtp && !req_df2 && strata::spec::angel_gate_on());
+                        if (gate_on && draft_on && !first_window) {
+                            // AngelSpec D-cut for MTP uses the full utility rule; DFlash2 keeps its calibrated survival gate.
+                            T = (use_mtp && !req_df2 && strata::spec::angel_gate_on())
+                                    ? angel_gate.choose(dprob.data(), S_mtp)
+                                    : df2_gate.choose(dprob.data(), S_mtp);
+                        }
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -19237,6 +19305,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_h(hist_dev);
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
+                    dump_hist(p, T, window.data());
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
@@ -19362,6 +19431,7 @@ int main(int argc, char** argv) {
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < max_new && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
+                    if (std::getenv("STRATA_ECHO_IDS") != nullptr) std::fprintf(stderr, "IDS %d\n", (int) outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
@@ -19455,9 +19525,18 @@ int main(int argc, char** argv) {
                     tr_k = 0;
                 }
                 if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
-                if (req_df2 && timed_round && strata::spec::df2_gate_on()) {   // STRATA_DF2_GATE=1: what this round showed about the survival of its drafts, and what a token cost
-                    if (!from_sfx) df2_gate.observe(dwin_s.data(), T, a);
-                    df2_gate.observe_round(std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), a + 1);
+                // AngelSpec D-cut observation: same survival/cost update for DFlash2 or (opt-in) native MTP.
+                if ((req_df2 && strata::spec::df2_gate_on()) ||
+                    (use_mtp && !req_df2 && strata::spec::angel_gate_on())) {
+                    // what this round showed about draft survival and the ms cost of a token
+                    const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                    if (use_mtp && !req_df2 && strata::spec::angel_gate_on()) {
+                        if (!from_sfx) angel_gate.observe(dwin_s.data(), T, a);
+                        angel_gate.observe_round(round_ms, a + 1);
+                    } else {
+                        if (!from_sfx) df2_gate.observe(dwin_s.data(), T, a);
+                        df2_gate.observe_round(round_ms, a + 1);
+                    }
                 }
                 if (timed_round && !eos && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,

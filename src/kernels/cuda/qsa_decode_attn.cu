@@ -966,7 +966,11 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
-    const bool use_query_swizzle = kernel < 0 && query_swizzle && !lane_cell && kv_mode == 1 &&
+    // The two switches are operand/order-preserving for every KV format whose K side is a plain row of 8 floats per
+    // lane: load8<0> (fp16 pool) and load8<1> (int8 codes + fp16 scale) both feed the same sq/h-score body.  Enabling
+    // mode 0 as well as mode 1 reaches the gfx906 FP32 prompt fallback (qsa_prompt_attn_batch returns false for the
+    // K1 kernel when the pools are not int8; prefill.cpp then calls this batch kernel).  Modes 2/3/4 keep their path.
+    const bool use_query_swizzle = kernel < 0 && query_swizzle && !lane_cell && (kv_mode == 0 || kv_mode == 1) &&
                                    query_swizzle_gfx906_device();
     static const bool query_swizzle_trace = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr;
     static thread_local bool query_swizzle_said = false;
@@ -985,19 +989,21 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     } else
 #undef STRATA_ATTN_LC
 #if defined(STRATA_HIP_GFX906)
-    // Opt-in INT8 batched attention: prefill, verification and MTP (including n_q=1).
-    // Other pool formats and lane-cell scoring keep their paths; qsa_decode_attn_step is unchanged.
+    // Opt-in gfx906 batched attention: prefill (including the FP32/FP16-pool fallback), verification and MTP
+    // (including n_q=1).  Lane-cell scoring, modes 2/3/4 and qsa_decode_attn_step keep their paths.
     // A k8v4 model's MTP drafter uses INT8 pools and can therefore take this path.
+#define STRATA_ATTN_GFX906(M, RED) attn_chunk_kernel<M, false, true, RED><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, \
+    (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (use_query_swizzle) {
-        // use_query_swizzle already requires INT8, warp scoring, and the calling
+        // use_query_swizzle already requires an fp16 or int8 pool, warp scoring, and the calling
         // thread's current device to be exactly gfx906 with a 64-lane wavefront.
         static const bool reduce12 = [] {
             const char* v = std::getenv("STRATA_GFX906_ATTN_REDUCE12");
             return v && v[0] == '1' && v[1] == '\0';
         }();
         if (reduce12) {
-            attn_chunk_kernel<1, false, true, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps,
-                (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            if (kv_mode == 0) STRATA_ATTN_GFX906(0, true);
+            else STRATA_ATTN_GFX906(1, true);
             static const bool trace = [] {
                 const char* v = std::getenv("STRATA_GFX906_ATTN_REDUCE12_TRACE");
                 return v && v[0] == '1' && v[1] == '\0';
@@ -1005,14 +1011,15 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
             static thread_local bool said = false;
             if (trace && !said) {
                 said = true;
-                std::fprintf(stderr, "strata attn-reduce12: selected=1 query_swizzle=1 kv_mode=1 nq=%lld cap=%lld\n",
-                             (long long) n_q, (long long) cap);
+                std::fprintf(stderr, "strata attn-reduce12: selected=1 query_swizzle=1 kv_mode=%d nq=%lld cap=%lld\n",
+                             kv_mode, (long long) n_q, (long long) cap);
             }
         } else {
-            attn_chunk_kernel<1, false, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps,
-                (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            if (kv_mode == 0) STRATA_ATTN_GFX906(0, false);
+            else STRATA_ATTN_GFX906(1, false);
         }
     } else
+#undef STRATA_ATTN_GFX906
 #endif
 #if !defined(__HIPCC__)
     if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
@@ -1094,7 +1101,9 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
-    if (query_swizzle && !lane_cell && kv_mode == 1 && query_swizzle_gfx906_device()) return false;
+    // Same formats as launch_chunks_batch's opt-in path: with the swizzle active these queries must go through the
+    // per-row batch call, which runs the swizzled/reduce12 kernel.  Modes 2/3/4 keep the slots kernel.
+    if (query_swizzle && !lane_cell && (kv_mode == 0 || kv_mode == 1) && query_swizzle_gfx906_device()) return false;
 #endif
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);

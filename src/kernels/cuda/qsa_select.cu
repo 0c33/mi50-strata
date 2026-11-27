@@ -9,6 +9,9 @@
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/amd_community.hpp"
+#if defined(__HIPCC__)
+#include "qsa_topk906_gfx906.hip.h"   // Strata-GFX906: opt-in gfx906 top-k, STRATA_TOPK906=1
+#endif
 
 #include <cuda_runtime.h>
 
@@ -2910,6 +2913,27 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
     if (nq <= 0) return;
+#if defined(__HIPCC__)
+    // Strata-GFX906: the lab-validated chunked top-k (bit-identical ids, 3.4-5.9x on 120k-262k cells).
+    // Default off; STRATA_TOPK906=1 opts in. Scratch is allocated once and reused, no host sync in the hot path.
+    static const bool topk906_on = [] {
+        const char* e = std::getenv("STRATA_TOPK906");
+        return e && e[0] == '1';
+    }();
+    // Only decode verify windows (nq 1..8, no active block count): prefill passes hundreds of query rows,
+    // which the fixed scratch is not sized for. Prefill keeps the stock top-k.
+    if (topk906_on && !old && active_blocks <= 0 && nq > 0 && nq <= qsa906::kMaxScratchRows &&
+        s.idx_block == R && cap >= qsa_selection_width(kTopkMaxCells, s)) {
+        // Scratch is a __device__ array in the header: no allocation, safe inside graph capture.
+        static int32_t* d_scr = nullptr;
+        if (!d_scr)
+            (void)hipGetSymbolAddress(reinterpret_cast<void**>(&d_scr), HIP_SYMBOL(qsa906::g_topk906_scratch));
+        if (d_scr && qsa906::topk906_launch(scores, steps, max_blocks, cap, ids, d_scr,
+                                            static_cast<int>(nq), qsa906::topk906_fixed_scratch_ints(),
+                                            reinterpret_cast<hipStream_t>(stream)) == hipSuccess)
+            return;
+    }
+#endif
 #if !defined(__HIPCC__)
     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
     // STRATA_QSA_CLUSTER=0: the one-CTA kernels below

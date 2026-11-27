@@ -201,6 +201,14 @@ if(STRATA_HIP_GFX906)
   enable_language(HIP)
   find_package(hip REQUIRED)
   find_package(hipblas REQUIRED)
+  # Strata-GFX906: the prompt path's rocBLAS solution-table reader (STRATA_ROCBLAS_TUNING) is gated on
+  # STRATA_ENABLE_HIP upstream; the gfx906 branch does not set it, so the table compiles to nothing.
+  find_package(rocblas CONFIG QUIET)
+  if(TARGET roc::rocblas)
+    set(STRATA_ROCBLAS_AVAILABLE ON)
+  else()
+    set(STRATA_ROCBLAS_AVAILABLE OFF)
+  endif()
   add_library(CUDA::cudart INTERFACE IMPORTED)
   target_link_libraries(CUDA::cudart INTERFACE hip::host)
   target_compile_definitions(CUDA::cudart INTERFACE STRATA_HIP_GFX906=1 __HIP_PLATFORM_AMD__=1)
@@ -897,7 +905,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(tune_hipblaslt tools/hip/tune_hipblaslt.cpp)
     target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
   endif()
-  if(STRATA_ENABLE_HIP AND STRATA_ROCBLAS_AVAILABLE)
+  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND STRATA_ROCBLAS_AVAILABLE)
     # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING; tools/hip/tune_rocblas makes one)
     target_compile_definitions(strata_prefill PRIVATE STRATA_ROCBLAS_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::rocblas)
@@ -2367,7 +2375,10 @@ if(STRATA_NATIVE_EXPERTS)
     endif()
     # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in STRATA_PF_FUSED=1; CUDA
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
+    # gfx906: mx-llama.cpp's repacked-weight expert GEMM (src/prefill/rp/, MIT). rp_moe.cu compiles to stubs off gfx906,
+    # and the change is opt-in at run time (STRATA_PF_RP / STRATA_DENSE_RP), so other builds are unaffected.
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_iq4_w4a8.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
+                src/prefill/rp_moe.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
     if(STRATA_EXPERIMENTAL_SM60 AND NOT STRATA_HIP_GFX906)
@@ -2606,6 +2617,16 @@ if(STRATA_NATIVE_EXPERTS)
     # the routed-expert products (MMQ) timed at the prompt path's shapes (16 experts a launch)
     add_executable(mmq_expert_bench src/prefill/mmq_expert_bench.cpp)
     target_link_libraries(mmq_expert_bench PRIVATE strata_mmq ggml-base CUDA::cudart)
+    # gfx906 gates for the repacked expert GEMM. These two bench sources live outside this port's file set: add the
+    # targets only when the sources are present, so a checkout without them still configures.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/rp_expert_bench.cpp")
+      add_executable(rp_expert_bench src/prefill/rp_expert_bench.cpp)
+      target_link_libraries(rp_expert_bench PRIVATE strata_mmq ggml-base CUDA::cudart)
+    endif()
+    if(STRATA_HIP_GFX906 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/dense_mmq_bench.cu")
+      add_executable(dense_mmq_bench src/prefill/dense_mmq_bench.cu)
+      target_link_libraries(dense_mmq_bench PRIVATE strata_prefill strata_mmq ggml-base ggml-cpu CUDA::cudart CUDA::cublas)
+    endif()
   elseif(STRATA_PREFILL_MMQ)
     # Compile only the pinned GGML MMQ and activation-quantizer sources used by prefill. This uses
     # common.cuh's native HIP path without enabling a second GGML HIP backend.
@@ -2628,6 +2649,7 @@ if(STRATA_NATIVE_EXPERTS)
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
       src/prefill/moe_f16_kq.cu
+      src/prefill/rp_moe.cu   # stubs on non-gfx906 HIP; keeps the prefill/gemm rp calls linked
       src/prefill/ggml_cuda_host.cu
       "${_strata_quantize_cu}")
     if(STRATA_MMQ_KQUANTS)
@@ -2646,6 +2668,7 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(${_strata_mmq_sources} PROPERTIES LANGUAGE HIP)
     # moe_fused.cu is Strata's own CUDA-shaped source: it takes the HIP compat headers, ggml's MMQ sources do not
     set_source_files_properties(src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_f16_kq.cu
+                                src/prefill/rp_moe.cu
                                 PROPERTIES INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
     add_library(strata_mmq STATIC ${_strata_mmq_sources})
     target_include_directories(strata_mmq

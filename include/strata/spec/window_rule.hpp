@@ -119,6 +119,74 @@ inline bool df2_gate_on() {
     static const bool v = [] { const char* e = std::getenv("STRATA_DF2_GATE"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
+// Strata-GFX906 / AngelSpec D-cut (2026-11-27): the request-local form of D-cut eq. 19-24.
+// AngelSpec's headline gains need (a) TTT-trained drafters, (b) DFly's B=8 block, (c) batch c>=48 for the
+// global budget; none apply to a vendor MTP head at c=1-2. This is the exact, output-preserving part:
+// estimate expected accepted tokens from prefix survival and pick the keep depth with the best
+// accepted-tokens / measured-cost ratio among the discrete ratios {0.25,0.5,0.75,1}.
+inline bool angel_gate_on() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_ANGEL_GATE"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+inline double angel_row_ms() {
+    static const double v = [] {
+        const char* e = std::getenv("STRATA_ANGEL_ROW_MS");
+        return e ? std::atof(e) : 3.0;
+    }();
+    return v;
+}
+struct AngelGate {
+    static constexpr int NB = 6, MAXD = 8;
+    double n[MAXD][NB] = {}, h[MAXD][NB] = {};   // survival counts by draft depth and confidence bucket
+    double ms_per_tok = 0.0;                     // EMA of wall ms per committed token
+    static int bucket(double c) {
+        return c < 0.15 ? 0 : c < 0.3 ? 1 : c < 0.5 ? 2 : c < 0.7 ? 3 : c < 0.85 ? 4 : 5;
+    }
+    static double prior(double c) { return std::pow(c, 1.3); }
+    double survival(int j, double c) const {
+        if (j < 1 || j >= MAXD) return c;
+        const int b = bucket(c);
+        return (h[j][b] + 3.0 * prior(c)) / (n[j][b] + 3.0);
+    }
+    /// expected accepted tokens for a keep depth of k rows (1 = target only, 1+D = full window)
+    double accepted(int k, const float* dprob) const {
+        double chain = 1.0, a = 1.0;
+        for (int j = 1; j < k && j < MAXD; ++j) {
+            chain *= (double) dprob[j - 1];
+            a += survival(j, chain);
+        }
+        return a;
+    }
+    /// D-cut eq. 24 at B=1: argmax over discrete keep ratios of accepted/(base + k*row_ms).
+    int choose(const float* dprob, int cap) const {
+        if (cap <= 1 || dprob == nullptr) return 1;
+        const double row = angel_row_ms();
+        const double base = ms_per_tok > 0.0 ? ms_per_tok : 9.0;
+        static const double rho[] = {0.25, 0.5, 0.75, 1.0};
+        int best = 1; double best_u = -1.0;
+        for (double r : rho) {
+            int k = (int) std::ceil(r * (double) cap);
+            if (k < 1) k = 1; if (k > cap) k = cap;
+            const double u = accepted(k, dprob) / (base + (double) (k - 1) * row);
+            if (u > best_u) { best_u = u; best = k; }
+        }
+        return best;
+    }
+    void observe(const float* dprob, int T, int a) {
+        double chain = 1.0;
+        for (int j = 1; j < T && j < MAXD; ++j) {
+            chain *= (double) dprob[j - 1];
+            const int b = bucket(chain);
+            n[j][b] += 1.0;
+            h[j][b] += (a >= j ? 1.0 : 0.0);
+        }
+    }
+    void observe_round(double round_ms, int committed) {
+        if (committed < 1) return;
+        const double m = round_ms / (double) committed;
+        ms_per_tok = ms_per_tok > 0.0 ? 0.9 * ms_per_tok + 0.1 * m : m;
+    }
+};
 inline double df2_gate_row_ms() {
     static const double v = [] { const char* e = std::getenv("STRATA_DF2_ROW_MS"); return e != nullptr && e[0] != '\0' ? std::atof(e) : 3.0; }();
     return v;
