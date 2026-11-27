@@ -1,4 +1,5 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
+#include <mutex>
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -2925,9 +2926,26 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (topk906_on && !old && active_blocks <= 0 && nq > 0 && nq <= qsa906::kMaxScratchRows &&
         s.idx_block == R && cap >= qsa_selection_width(kTopkMaxCells, s)) {
         // Scratch is a __device__ array in the header: no allocation, safe inside graph capture.
-        static int32_t* d_scr = nullptr;
-        if (!d_scr)
-            (void)hipGetSymbolAddress(reinterpret_cast<void**>(&d_scr), HIP_SYMBOL(qsa906::g_topk906_scratch));
+        // The __device__ array has its own address on each card (layer split: the old single cached pointer
+        // faulted on card 1), and each stream of a card gets its own slot; >4 streams on one card -> stock top-k.
+        int32_t* d_scr = nullptr;
+        {
+            static std::mutex mu;
+            static int32_t* base[16] = {};
+            static hipStream_t owner[16][qsa906::kScratchSlots] = {};
+            static bool used[16][qsa906::kScratchSlots] = {};
+            int dev = -1;
+            const hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+            if (hipGetDevice(&dev) == hipSuccess && dev >= 0 && dev < 16) {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!base[dev])
+                    (void)hipGetSymbolAddress(reinterpret_cast<void**>(&base[dev]), HIP_SYMBOL(qsa906::g_topk906_scratch));
+                for (int k = 0; base[dev] && k < qsa906::kScratchSlots; ++k) {
+                    if (!used[dev][k]) { used[dev][k] = true; owner[dev][k] = st; }
+                    if (owner[dev][k] == st) { d_scr = base[dev] + (size_t) k * qsa906::topk906_fixed_scratch_ints(); break; }
+                }
+            }
+        }
         if (d_scr && qsa906::topk906_launch(scores, steps, max_blocks, cap, ids, d_scr,
                                             static_cast<int>(nq), qsa906::topk906_fixed_scratch_ints(),
                                             reinterpret_cast<hipStream_t>(stream)) == hipSuccess)

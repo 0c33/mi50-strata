@@ -18900,7 +18900,12 @@ int main(int argc, char** argv) {
                         B = PW{};
                         if (!last) {
                             mtp.set_source_R(V1(A).final_R(0));
-                            chain_n = strata::kernels::kVerifyNarrowT - 1;
+                            // STRATA_CHAIN_CAP=1: a fresh chain feeds A (<= S_mtp - 1 drafts) and B (S_mtp outputs past
+                            // A's), so 2*S_mtp - 1 steps cover every consumer; the rest only kept the drafter busy on
+                            // its card (chain late).  The first steps are the same either way: committed tokens unchanged.
+                            static const bool chain_cap = [] { const char* e = std::getenv("STRATA_CHAIN_CAP"); return e && e[0] == '1'; }();
+                            chain_n = chain_cap ? std::min(strata::kernels::kVerifyNarrowT - 1, std::max(1, 2 * S_mtp - 1))
+                                                : strata::kernels::kVerifyNarrowT - 1;
                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
                                 return die(err);
                             chain_kind = 2;

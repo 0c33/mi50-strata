@@ -1,6 +1,7 @@
 // qsa_topk906_gfx906.hip.h - gfx906 chunked weighted radix top-k, integrated from the lab kernel
 // (kernels/qsa_topk906/qsa_topk906.cu). Bit-identical ids; 3.4-5.9x faster than the stock wide kernel.
 // Opt-in: STRATA_TOPK906=1 in qsa_block_topk(). Default path is unchanged.
+#include <atomic>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdlib>
@@ -57,7 +58,10 @@ constexpr int kMaxScratchRows = 8;
 constexpr int kMaxScratchBlocks = 131072;
 constexpr int kFixedScratchInts = kMaxScratchRows * (kCandOff + kMaxScratchBlocks) +
                                   kMaxScratchRows * (kHist1 + kHist2) + 4 * kMaxScratchRows;
-__device__ int32_t g_topk906_scratch[kFixedScratchInts];
+// One slot per (card, stream): the pipelined verifiers of one card may run on different streams, and the
+// in-kernel init handshake (per-launch epoch) must never see another launch's epoch.  4 x ~4.5 MB per card.
+constexpr int kScratchSlots = 4;
+__device__ int32_t g_topk906_scratch[kScratchSlots * kFixedScratchInts];
 inline int topk906_fixed_scratch_ints() { return kFixedScratchInts; }
 __device__ __forceinline__ int block_weight(int b, int n_bid, int n_kv) {
     return b < n_bid ? R : (n_kv - n_bid * R);
@@ -438,9 +442,9 @@ hipError_t topk906_launch(const float* scores, const int32_t* steps, int64_t max
     // now does that clearing in place (a 1.6 KB memset costs a full dispatch, ~4.5 us on this box);
     // the epoch makes the handshake immune to the poison and to a reused buffer.  Rows that do not
     // fit in one residency round keep the old stream memset.
-    static uint32_t s_epoch = 0;
-    uint32_t epoch = ++s_epoch;
-    if (epoch == 0u || epoch == 0x5A5A5A5Au) epoch = ++s_epoch;
+    static std::atomic<uint32_t> s_epoch{0};   // host threads of both stages launch: no torn increments
+    uint32_t epoch = s_epoch.fetch_add(1u) + 1u;
+    if (epoch == 0u || epoch == 0x5A5A5A5Au) epoch = s_epoch.fetch_add(1u) + 1u;
     const bool dev_init = (int64_t) kG * nq <= 512;
     if (!dev_init) {
         hipError_t e = hipMemsetAsync(scratch, 0, sizeof(int32_t) * (size_t) (hdr + hists), stream);
