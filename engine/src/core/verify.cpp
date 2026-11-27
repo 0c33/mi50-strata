@@ -6070,9 +6070,24 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
-        if (pool != nullptr)
+        bool deferred = false;   // STRATA_CPU_ASYNC: the pool's worker raises h_flag_ once the CPU rows are written
+        const bool async_cpu = pool != nullptr && cpu_async_on();
+        // the PLE rows (the stage holding layer 1, window step 0) are staged before the pool when its worker may raise
+        // flag 1 itself (they only have to land before flag 1; the stock order stages them after the CPU experts)
+        if (async_cpu && fl_k_ == 0 && !gather_ple()) return -1;
+        if (pool != nullptr) {
+            CpuDefer& cdf = cpu_defer();
+            if (async_cpu) {
+                cdf.flag = (volatile uint32_t*) h_flag_;
+                cdf.want = want;
+                cdf.taken = false;
+            }
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+            deferred = cdf.taken;
+            cdf.flag = nullptr;
+            cdf.taken = false;
+        }
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", fl_k_, l,
                               (int64_t) ms_since(b));
         progress_tick();
@@ -6088,8 +6103,8 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
-        if (fl_k_ == 0 && !gather_ple()) return -1;
-        *(volatile uint32_t*) h_flag_ = want;
+        if (fl_k_ == 0 && !async_cpu && !gather_ple()) return -1;
+        if (!deferred) *(volatile uint32_t*) h_flag_ = want;
         ++fl_k_;
         ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();

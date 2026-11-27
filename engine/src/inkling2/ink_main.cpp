@@ -127,7 +127,11 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
     return 0;
 }
 
-static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark) {
+static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark,
+                     const std::vector<int32_t>& real_ids) {
+    // Strata-GFX906: --prompt-ids with --bench reads that real prompt (one slot copy each) instead of the synthetic one, so
+    // speculative drafting is measured on real text.
+    if (!real_ids.empty()) prompt_len = static_cast<int>(real_ids.size());
     InkModelFile mf;
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) {
@@ -175,7 +179,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         for (int s = 0; s < P; ++s) {
             for (int k = 0; k < len; ++k) {
                 bool is_last = (p0 + k == prompt_len - 1);
-                batch.push(s, p0 + k, 100 + ((s * 31 + p0 + k) % 1000), is_last);
+                batch.push(s, p0 + k, real_ids.empty() ? 100 + ((s * 31 + p0 + k) % 1000) : real_ids[p0 + k], is_last);
             }
         }
         if (!backend->forward_batch(batch, (p0 + len == prompt_len) ? logits.data() : nullptr, nullptr, err)) {
@@ -193,6 +197,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
 
     double t_dec0 = now_s();
     int total_gen = 0;
+    long spec_steps = 0, spec_emitted = 0, spec_drafted = 0, plain_steps = 0;
+    std::vector<int32_t> gen_ids{next_tok[0]};   // slot 0: drafting must give the same greedy tokens as plain decode
     if (use_dspark && P == 1) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
@@ -204,12 +210,15 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                     0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                 if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                 if (n_emit > 0) {
+                    ++spec_steps; spec_emitted += n_emit; spec_drafted += drafted;
+                    gen_ids.insert(gen_ids.end(), emitted, emitted + n_emit);
                     next_tok[0] = emitted[n_emit - 1];
                     cur_pos += n_emit;
                     total_gen += n_emit;
                     continue;
                 }
             }
+            ++plain_steps;
             batch.clear();
             batch.capture_taps = true;
             batch.push(0, cur_pos++, next_tok[0], true);
@@ -220,6 +229,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             int32_t best = 0;
             for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
             next_tok[0] = best;
+            gen_ids.push_back(best);
             ++total_gen;
         }
     } else {
@@ -236,6 +246,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 int32_t best = 0;
                 for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                 next_tok[s] = best;
+                if (s == 0) gen_ids.push_back(best);
                 ++total_gen;
             }
         }
@@ -246,6 +257,18 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+    {
+        uint64_t h = 1469598103934665603ull;   // FNV-1a of the first 200 generated ids of slot 0
+        const size_t n = std::min<size_t>(gen_ids.size(), 200);
+        for (size_t i = 0; i < n; ++i) { h ^= static_cast<uint32_t>(gen_ids[i]); h *= 1099511628211ull; }
+        std::string head;
+        for (size_t i = 0; i < std::min<size_t>(gen_ids.size(), 16); ++i) head += (i ? "," : "") + std::to_string(gen_ids[i]);
+        printf("[bench] tokens: %zu generated, hash(first %zu)=%016llx, first: %s\n", gen_ids.size(), n,
+               static_cast<unsigned long long>(h), head.c_str());
+    }
+    if (spec_steps + plain_steps > 0)
+        printf("[bench] dspark: %ld spec steps emitted %ld tokens (%.2f per step, %ld drafted), %ld plain steps\n",
+               spec_steps, spec_emitted, spec_steps ? double(spec_emitted) / spec_steps : 0.0, spec_drafted, plain_steps);
     return 0;
 }
 
@@ -282,11 +305,18 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
     if (V != V_ref) { fprintf(stderr, "vocab mismatch %d vs %d\n", V, V_ref); return 1; }
 
     std::vector<float> got_lg(static_cast<size_t>(n_tok) * V);
-    StepBatch batch;
-    for (int i = 0; i < n_tok; ++i) batch.push(0, i, ids[i], true);
-    if (!backend->forward_batch(batch, got_lg.data(), nullptr, err)) {
-        fprintf(stderr, "forward: %s\n", err.c_str());
-        return 1;
+    // INK_KLD_STEP=k (planner, 2026-11-23): feed the ids k at a time into the same slot so the B<=4 decode kernels
+    // are what gets scored (k=1 is exact decode). Default: one batch of all ids, as before.
+    const char* kstep_env = std::getenv("INK_KLD_STEP");
+    const int kstep = kstep_env ? std::max(1, std::atoi(kstep_env)) : n_tok;
+    for (int i0 = 0; i0 < n_tok; i0 += kstep) {
+        const int i1 = std::min(n_tok, i0 + kstep);
+        StepBatch batch;
+        for (int i = i0; i < i1; ++i) batch.push(0, i, ids[i], true);
+        if (!backend->forward_batch(batch, got_lg.data() + static_cast<size_t>(i0) * V, nullptr, err)) {
+            fprintf(stderr, "forward: %s\n", err.c_str());
+            return 1;
+        }
     }
 
     double kld_sum = 0.0, nll_sum = 0.0;
@@ -546,7 +576,12 @@ int main(int argc, char** argv) {
     if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);
     if (!kld_ref.empty()) return cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu);
     if (!dump_ref.empty()) return cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu);
-    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark);
+    if (mode_bench) {
+        std::vector<int32_t> real_ids;
+        std::string id_err;
+        if (!prompt_ids_str.empty() && !parse_id_list(prompt_ids_str, real_ids, id_err)) { fprintf(stderr, "%s\n", id_err.c_str()); return 2; }
+        return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, real_ids);
+    }
 
     if (cfg.model_path.empty()) {
         fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");

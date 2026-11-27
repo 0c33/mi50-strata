@@ -23,9 +23,12 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/platform/cpu_relax.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <unistd.h>
 #endif
@@ -35,6 +38,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -3789,7 +3793,8 @@ void RouterLookahead::run() {
         if (scored) src_->warm_scored(layer, want.data(), wconf.data(), (int64_t) want.size(), dj + 1);
         else src_->warm(layer, want.data(), (int64_t) want.size());
         if (fs != nullptr && dj == 0)   // the next layer only: a deeper guess is too often wrong to spend a copy on
-            for (const int64_t e : want) fs->predict(src_, layer, (int32_t) e);
+            if (fs_request_on())
+                for (const int64_t e : want) fs->predict(src_, layer, (int32_t) e);
         predicted_.fetch_add((int64_t) want.size(), std::memory_order_relaxed);
         }
         busy_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
@@ -5423,6 +5428,239 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+// ---- STRATA_CPU_ASYNC (2026-11-11): the CPU's experts of a pipelined verify layer on one worker thread
+CpuDefer& cpu_defer() {
+    static thread_local CpuDefer c;
+    return c;
+}
+namespace {
+std::atomic<int> g_cpu_async_req{-1};
+}  // namespace
+std::atomic<int> g_fs_req{-1};
+void set_fs_request(int v) { g_fs_req.store(v < 0 ? -1 : (v != 0 ? 1 : 0), std::memory_order_relaxed); }
+bool fs_request_on() { return g_fs_req.load(std::memory_order_relaxed) != 0; }
+void set_cpu_async_request(int v) { g_cpu_async_req.store(v < 0 ? -1 : (v != 0 ? 1 : 0), std::memory_order_relaxed); }
+bool cpu_async_on() {
+    static const bool env = [] { const char* v = std::getenv("STRATA_CPU_ASYNC"); return v != nullptr && std::atoi(v) != 0; }();
+    const int r = g_cpu_async_req.load(std::memory_order_relaxed);
+    return r >= 0 ? r != 0 : env;
+}
+
+namespace {
+std::mutex& cpu_pool_mutex() {   // STRATA_CPU_ASYNC: the worker and an inline dispatch never drive the pool at once
+    static std::mutex m;
+    return m;
+}
+struct CpuAsyncJob {
+    ExpertDispatch* d = nullptr;
+    GpuPlanSink* plan = nullptr;                  ///< the stage's plan sink when the layer was planned
+    int64_t layer = 0, n_tok = 0, k = 0;
+    const float* x_f = nullptr;                   ///< the verifier's mapped rows: the GPU waits on `flag` before it
+    float* out = nullptr;                         ///< writes or reads them again
+    strata::kernels::cpu::NativeArithmetic arith = strata::kernels::cpu::NativeArithmetic::Default;
+    bool gpu_zeroes_hits = false;
+    volatile uint32_t* flag = nullptr;
+    uint32_t want = 0;
+    int32_t ids[kMaxWindowEntries];
+    int32_t kind[kMaxWindowEntries];
+};
+
+class CpuAsync {
+public:
+    static CpuAsync& get() {
+        static CpuAsync* a = new CpuAsync;   // never destroyed: the thread is detached, nothing joins it at exit
+        return *a;
+    }
+    void push(const CpuAsyncJob& j) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            q_.push_back(j);
+        }
+        pending_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst)) cv_.notify_one();
+    }
+
+private:
+    CpuAsync() {
+        // STRATA_CPU_ASYNC_CORE=N: pin the worker to logical processor N (give it a core the pool does not use: with
+        // --pool-workers one less than the default, the core the last worker had)
+        const char* cv = std::getenv("STRATA_CPU_ASYNC_CORE");
+        const int core = cv != nullptr && cv[0] != '\0' ? std::atoi(cv) : -1;
+        std::thread([this, core] {
+#if defined(__linux__)
+            if (core >= 0) {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                CPU_SET(core, &set);
+                (void) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+            }
+#endif
+            loop();
+        }).detach();
+        std::fprintf(stderr, "strata serve: STRATA_CPU_ASYNC: the verify windows' CPU experts run on their own thread (core %d)\n", core);
+    }
+    void loop() {
+        for (;;) {
+            // spin while decode keeps it busy (a doorbell every ~0.5 ms), sleep after 3 ms without work
+            auto t0 = std::chrono::steady_clock::now();
+            int spins = 0;
+            while (pending_.load(std::memory_order_acquire) == 0) {
+                strata_cpu_pause();
+                if (++spins < 256) continue;
+                spins = 0;
+                if (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(3)) continue;
+                std::unique_lock<std::mutex> lk(mu_);
+                sleeping_.store(true, std::memory_order_seq_cst);
+                cv_.wait(lk, [&] { return !q_.empty(); });
+                sleeping_.store(false, std::memory_order_seq_cst);
+                break;
+            }
+            CpuAsyncJob* j = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (q_.empty()) continue;
+                cur_ = q_.front();
+                q_.pop_front();
+                j = &cur_;
+            }
+            pending_.fetch_sub(1, std::memory_order_seq_cst);
+            run(*j);
+        }
+    }
+    void run(const CpuAsyncJob& j);
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<CpuAsyncJob> q_;
+    CpuAsyncJob cur_;
+    std::atomic<int64_t> pending_{0};
+    std::atomic<bool> sleeping_{false};
+    std::vector<strata::kernels::cpu::ActQ> act_;
+    std::vector<uint8_t> nact_;
+    std::vector<strata::kernels::cpu::ExpertJobMulti> jobs_;
+    std::vector<int16_t> job_of_;
+    std::vector<int64_t> miss_;
+};
+
+// expert_pool_dispatch_multi's CPU part for a deferred layer (cold_mode 0, no peer, no remote tiers): the same
+// activations, the same jobs in the same order, the same kernels - then the layer's flag
+void CpuAsync::run(const CpuAsyncJob& j) {
+    using namespace strata::kernels::cpu;
+    ExpertDispatch& d = *j.d;
+    const FileExpertSource::DecodeScope decode_scope;
+    const ExpertLayout& lay = expert_layout();
+    const bool native = lay.native;
+    const int64_t layer = j.layer, n_tok = j.n_tok, k = j.k, n = n_tok * k;
+    const auto c1 = std::chrono::steady_clock::now();
+    if ((int64_t) act_.size() < (int64_t) strata::kernels::kWindowMaxT) act_.resize((size_t) strata::kernels::kWindowMaxT);
+    if (native && nact_.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
+        nact_.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
+    if (job_of_.size() != (size_t) d.n_expert) job_of_.assign((size_t) d.n_expert, (int16_t) -1);
+    if (jobs_.size() < (size_t) kMaxWindowEntries) jobs_.resize((size_t) kMaxWindowEntries);
+    for (int64_t t = 0; t < n_tok; ++t) {
+        if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) layer].gu_type))
+            act_quant_any(j.x_f + (size_t) t * H, H, act_[(size_t) t]);
+        else if (native)
+            native_quant_act(lay.fmt[(size_t) layer], j.x_f + (size_t) t * H, nact_.data() + (size_t) t * kNativeActBytes);
+        else
+            act_quant_q8_1(j.x_f + (size_t) t * H, H, act_[(size_t) t]);
+    }
+    const auto c2 = std::chrono::steady_clock::now();
+    miss_.clear();
+    for (int64_t i = 0; i < n; ++i)
+        if (j.kind[i] == -1 && j.ids[i] >= 0 && j.ids[i] < d.n_expert &&
+            std::find(miss_.begin(), miss_.end(), (int64_t) j.ids[i]) == miss_.end())
+            miss_.push_back(j.ids[i]);
+    d.src->prefetch(layer, miss_.data(), (int64_t) miss_.size());
+    int njobs = 0;
+    int64_t hits = 0, offl = 0, tails = 0, refused = 0, entries = 0;
+    bool bad = false;
+    for (int64_t t = 0; t < n_tok && !bad; ++t)
+        for (int64_t jj = 0; jj < k; ++jj) {
+            const int64_t i = t * k + jj;
+            const int64_t e = j.ids[i];
+            float* row = j.out + (size_t) i * H;
+            if (e < 0 || e >= d.n_expert) {
+                d.fail = "a routed expert id is out of range";
+                d.fail_layer = layer;
+                d.fail_expert = e;
+                d.failed = true;
+                bad = true;
+                break;
+            }
+            if (j.kind[i] == -2) {
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                ++tails;
+                continue;
+            }
+            if (j.kind[i] >= 0) {
+                if (j.kind[i] == 0) ++hits;
+                else ++offl;
+                if (!(j.gpu_zeroes_hits && (j.kind[i] == 0 || j.kind[i] == 1))) std::memset(row, 0, (size_t) H * sizeof(float));
+                continue;
+            }
+            ++refused;
+            int16_t& jo = job_of_[(size_t) e];
+            if (jo < 0) {
+                const uint8_t* b = d.src->blob(layer, e);
+                if (b == nullptr) {
+                    d.fail = "the expert source could not produce a blob";
+                    d.fail_layer = layer;
+                    d.fail_expert = e;
+                    ++d.missing;
+                    d.failed = true;
+                    bad = true;
+                    break;
+                }
+                jo = (int16_t) njobs++;
+                ExpertJobMulti& nj = jobs_[(size_t) jo];
+                nj.blob = b;
+                nj.nt = 0;
+                nj.fmt = nullptr;
+            }
+            if (jobs_[(size_t) jo].nt == MAXT) {   // as the inline path: more than MAXT tokens, a further job
+                const int16_t prev = jo;
+                jo = (int16_t) njobs++;
+                ExpertJobMulti& nj = jobs_[(size_t) jo];
+                nj.blob = jobs_[(size_t) prev].blob;
+                nj.fmt = jobs_[(size_t) prev].fmt;
+                nj.nt = 0;
+            }
+            ExpertJobMulti& jb = jobs_[(size_t) jo];
+            jb.act[jb.nt] = &act_[(size_t) t];
+            jb.nact[jb.nt] = native ? nact_.data() + (size_t) t * kNativeActBytes : nullptr;
+            jb.out[jb.nt] = row;
+            ++jb.nt;
+            ++entries;
+        }
+    const auto c3 = std::chrono::steady_clock::now();
+    if (j.plan != nullptr) j.plan->cpu_jobs = njobs;
+    if (njobs > 0 && !bad) {
+        std::lock_guard<std::mutex> plk(cpu_pool_mutex());
+        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) layer], jobs_.data(), njobs, j.arith);
+        else d.pool->run_split_multi(jobs_.data(), njobs);
+    }
+    const auto c4 = std::chrono::steady_clock::now();
+    // the rows are written: raise the layer's flag (never lower it - a released wait may have raised it past us)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
+    if (*j.flag < j.want) *j.flag = j.want;
+    for (int64_t i = 0; i < n; ++i)
+        if (j.ids[i] >= 0 && j.ids[i] < d.n_expert) job_of_[(size_t) j.ids[i]] = -1;
+    for (int q = 0; q < njobs; ++q) jobs_[(size_t) q].nt = 0;
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    d.cache_hits += hits;
+    d.offload_entries += offl;
+    d.tail_skipped += tails;
+    d.cache_refused += refused;
+    d.multi_entries += entries;
+    d.multi_misses += njobs;
+    d.ms_actq += ms(c1, c2);
+    d.ms_jobs += ms(c2, c3);
+    d.ms_run += ms(c3, c4);
+}
+}  // namespace
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
@@ -5590,10 +5828,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
-                } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr)) {
+                } else if (d.fs != nullptr && fs_request_on() && d.fs->take(d.layers, e, ptr)) {
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
-                    if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
+                    if (d.fs != nullptr && fs_request_on()) d.fs->note_miss(d.src, d.layers, e);
                     if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
@@ -5736,6 +5974,32 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
+    if (any_cpu && cpu_async_on()) {   // STRATA_CPU_ASYNC: the worker computes the CPU's experts and raises the flag
+        CpuDefer& cdf = cpu_defer();
+        if (cdf.flag != nullptr && d.peer == nullptr && d.remote_count == 0 && d.cold_mode == 0 && d.dres_check == nullptr &&
+            n <= kMaxWindowEntries) {
+            static thread_local CpuAsyncJob job;
+            job.d = &d;
+            job.plan = d.plan;
+            job.layer = d.layers;
+            job.n_tok = n_tok;
+            job.k = k;
+            job.x_f = x_f;
+            job.out = out;
+            job.arith = arithmetic;
+            job.gpu_zeroes_hits = gpu_zeroes_hits;
+            job.flag = cdf.flag;
+            job.want = cdf.want;
+            std::memcpy(job.ids, ids, (size_t) n * sizeof(int32_t));
+            std::memcpy(job.kind, kind, (size_t) n * sizeof(int32_t));
+            cdf.taken = true;
+            d.ms_plan += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+            ++d.layers;
+            d.experts += n_tok * k;
+            CpuAsync::get().push(job);
+            return;
+        }
+    }
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
         for (int64_t i = 0; i < n && !published; ++i)
@@ -5932,6 +6196,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
+        std::unique_lock<std::mutex> plk(cpu_pool_mutex(), std::defer_lock);
+        if (cpu_async_on()) plk.lock();   // a deferred layer of another window may still be on the pool
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
@@ -6695,15 +6961,44 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // writes experts.bin from the arena).  The file offsets (loff) stay packed; only the destination moves.
     padded_ = false;
     pad_ = PadMap{};
-    if (pin_by_need_ && !pin_pairs_.empty() && !arena_mmap && shared_arena_file.empty()) {   // (a shared arena file has one layout for every process: the packed one)
+    // STRATA_ARENA_TRIM (set_trim): the padded layout with each layer's trimmed experts at its end, behind spare slots
+    const bool trim = !trim_.empty() && !pin_by_need_ && !arena_mmap && shared_arena_file.empty() && from_gguf;
+    trim_keep_.clear();
+    trim_pad_.clear();
+    released_.clear();
+    if (!trim_.empty() && !trim)
+        std::fprintf(stderr, "strata generate: STRATA_ARENA_TRIM ignored (it needs the GGUF-native arena in RAM, without pin by need)\n");
+    if ((pin_by_need_ && !pin_pairs_.empty() && !arena_mmap && shared_arena_file.empty()) || trim) {   // (a shared arena file has one layout for every process: the packed one)
         padded_ = true;
+        if (trim) {
+            pad_.n_expert = n_expert;
+            pad_.pos.assign((size_t) (n_layers * n_expert), 0);
+        }
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
             const uint64_t b = lay.blob_bytes(l), s = (b + 4095) & ~(uint64_t) 4095;
+            int64_t slots = n_expert;
+            if (trim) {
+                std::vector<uint8_t> cut((size_t) n_expert, 0);
+                if ((size_t) l < trim_.size())
+                    for (const int32_t e : trim_[(size_t) l])
+                        if (e >= 0 && e < n_expert) cut[(size_t) e] = 1;
+                // a copy of a whole VRAM slot (the largest blob) starting at the last kept expert stays registered
+                const int64_t pad_slots = (int64_t) (((uint64_t) lay.max_blob + s - 1) / s);
+                int32_t k = 0;
+                for (int64_t e = 0; e < n_expert; ++e)
+                    if (!cut[(size_t) e]) pad_.pos[(size_t) (l * n_expert + e)] = k++;
+                int32_t t = k + (int32_t) pad_slots;
+                for (int64_t e = 0; e < n_expert; ++e)
+                    if (cut[(size_t) e]) pad_.pos[(size_t) (l * n_expert + e)] = t++;
+                trim_keep_.push_back(k);
+                trim_pad_.push_back((int32_t) pad_slots);
+                slots = n_expert + pad_slots;
+            }
             pad_.dst_off.push_back(at);
             pad_.blob.push_back(b);
             pad_.stride.push_back(s);
-            at += s * (uint64_t) n_expert;
+            at += s * (uint64_t) slots;
         }
         pad_.total = at;
     }
@@ -6713,7 +7008,18 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // number of cudaHostRegister calls stays far below the number of pairs.
     std::vector<std::pair<uint64_t, uint64_t>> need_ranges;
     const bool by_need = padded_;
-    if (by_need) {
+    if (by_need && trim) {
+        uint64_t kept = 0, cut = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const uint64_t s = pad_.stride[(size_t) l];
+            const uint64_t len = (uint64_t) (trim_keep_[(size_t) l] + trim_pad_[(size_t) l]) * s;
+            if (len > 0) need_ranges.emplace_back(pad_.dst_off[(size_t) l], len);
+            kept += (uint64_t) trim_keep_[(size_t) l] * s;
+            cut += (uint64_t) (n_expert - trim_keep_[(size_t) l]) * s;
+        }
+        std::fprintf(stderr, "strata generate: STRATA_ARENA_TRIM: %.2f GiB of experts registered, %.2f GiB laid out at the layers' ends "
+                             "(handed back once the GPU caches hold them)\n", (double) kept / 1073741824.0, (double) cut / 1073741824.0);
+    } else if (by_need) {
         // every blob starts on a page and owns its whole stride (pad included), so a run of adjacent blobs is one exact
         // range: [first start, last start + stride).  The best rank of a run's members is its priority.
         struct Ext { uint64_t off, len; size_t rank; int tier; };
@@ -6950,6 +7256,16 @@ void ArenaExpertSource::close() {
     map_ = nullptr;
     map_bytes_ = 0;
     inputs_.clear();
+    if (repin_dev_ && base_ != nullptr) {   // trim v2: the re-read blobs registered on their own go before the arena
+        for (int64_t i = 0; i < blobs_; ++i)
+            if (repin_dev_[(size_t) i].load(std::memory_order_acquire) != nullptr) {
+                (void) cudaHostUnregister(const_cast<uint8_t*>(base_) + arena_off(i / n_expert_, i % n_expert_));
+                (void) cudaGetLastError();
+            }
+    }
+    repin_dev_.reset();
+    trim_locked_.clear();
+    released_.clear();
     if (arena_ != nullptr) {
         delete (PinnedArena*) arena_;
         arena_ = nullptr;
@@ -6992,6 +7308,125 @@ uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
 #endif
 }
 
+bool ArenaExpertSource::trim_member(int64_t layer, int64_t expert) const {
+    if (trim_keep_.empty() || pad_.pos.empty() || layer < 0 || expert < 0 || expert >= n_expert_ ||
+        (size_t) layer >= trim_keep_.size())
+        return false;
+    return pad_.pos[(size_t) (layer * n_expert_ + expert)] >= trim_keep_[(size_t) layer] + trim_pad_[(size_t) layer];
+}
+
+uint64_t ArenaExpertSource::release_trimmed(const std::function<bool(int64_t, int64_t)>& ok) {
+#if defined(_WIN32)
+    (void) ok;
+    return 0;
+#else
+    if (trim_keep_.empty() || base_ == nullptr || !padded_ || map_ != nullptr) return 0;
+    if (released_.empty()) released_.assign((size_t) blobs_, 0);
+    // Trim v2: the adaptive tier's lock (STRATA_ARENA_TRIM_LOCK=0: off) and the re-read blobs' device aliases
+    static const bool lock_on = [] { const char* v = std::getenv("STRATA_ARENA_TRIM_LOCK"); return v == nullptr || std::atoi(v) != 0; }();
+    if (lock_on && trim_locked_.empty()) trim_locked_.assign((size_t) blobs_, 0);
+    if (!repin_dev_) {
+        repin_dev_.reset(new std::atomic<const uint8_t*>[(size_t) blobs_]);
+        for (int64_t i = 0; i < blobs_; ++i) repin_dev_[(size_t) i].store(nullptr, std::memory_order_relaxed);
+    }
+    uint64_t total = 0;
+    int64_t layers = 0, kept_layers = 0;
+    for (int64_t l = 0; l < (int64_t) trim_keep_.size(); ++l) {
+        if ((size_t) l >= trim_.size() || trim_[(size_t) l].empty()) continue;
+        bool all = true;
+        for (const int32_t e : trim_[(size_t) l])
+            if (!ok(l, e)) { all = false; break; }
+        if (!all) { ++kept_layers; continue; }
+        const uint64_t s = pad_.stride[(size_t) l];
+        const uint64_t off = pad_.dst_off[(size_t) l] + (uint64_t) (trim_keep_[(size_t) l] + trim_pad_[(size_t) l]) * s;
+        const uint64_t len = (uint64_t) trim_[(size_t) l].size() * s;
+        uint8_t* p = const_cast<uint8_t*>(base_) + off;
+        (void) munlock(p, (size_t) len);   // (a hole the arena locked resident; harmless when it was not)
+        if (madvise(p, (size_t) len, MADV_DONTNEED) != 0) { ++kept_layers; continue; }
+        for (const int32_t e : trim_[(size_t) l]) {
+            released_[(size_t) (l * n_expert_ + e)] = 1;
+            if (!trim_locked_.empty()) trim_locked_[(size_t) (l * n_expert_ + e)] = 1;
+        }
+        total += len;
+        ++layers;
+    }
+    std::fprintf(stderr, "strata generate: STRATA_ARENA_TRIM: %.2f GiB of VRAM-held experts handed back to the OS (%lld layers; "
+                         "%lld kept their tails: an expert there is not in a slot the prompt path never borrows); %s; one read "
+                         "again anyway is registered again (pinned)\n",
+                 (double) total / 1073741824.0, (long long) layers, (long long) kept_layers,
+                 trim_locked_.empty() ? "the adaptive tier may evict them (STRATA_ARENA_TRIM_LOCK=0)"
+                                      : "the adaptive tier keeps them in their VRAM slots");
+    return total;
+#endif
+}
+
+const uint8_t* ArenaExpertSource::reread(int64_t layer, int64_t expert) const {
+    // A handed-back expert that is read anyway (an adaptive swap moved it out of VRAM, a path nobody expected): its blob is
+    // read again from the GGUF into its own place in the arena (fresh, unregistered pages) and is an ordinary RAM blob from
+    // then on.  Rare by construction; said once.
+    const size_t idx = (size_t) (layer * n_expert_ + expert);
+    uint8_t* dst = const_cast<uint8_t*>(base_) + arena_off(layer, expert);
+    std::lock_guard<std::mutex> g(reread_mu_);
+    if (!released_[idx]) return dst;   // another thread brought it back meanwhile
+    const int64_t nth = reread_n_.fetch_add(1) + 1;
+    if (nth == 1)
+        std::fprintf(stderr, "strata: STRATA_ARENA_TRIM: a handed-back expert (layer %lld, expert %lld) was read - read again "
+                             "from the GGUF into the arena and registered again (said at 1, 16, 64, 256, ...)\n",
+                     (long long) layer, (long long) expert);
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t blob = lay.bytes[(size_t) layer];
+    const auto& fm = lay.fmt[(size_t) layer];
+    const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+    const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+    for (int r = 0; r < 3; ++r) {
+        const std::string name = expert_gguf_file(gguf_, lay, layer, r);
+        std::FILE* f = std::fopen(name.c_str(), "rb");
+        bool good = f != nullptr;
+        if (good) {
+            const uint64_t src = lay.gguf_off[(size_t) (3 * layer + r)] + (uint64_t) expert * per[r];
+#if defined(_WIN32)
+            good = _fseeki64(f, (long long) src, SEEK_SET) == 0 &&
+#else
+            good = fseeko(f, (off_t) src, SEEK_SET) == 0 &&
+#endif
+                   std::fread(dst + at[r], 1, (size_t) per[r], f) == (size_t) per[r];
+            std::fclose(f);
+        }
+        if (!good) {
+            std::fprintf(stderr, "strata: STRATA_ARENA_TRIM: expert (layer %lld, expert %lld) could not be read again from %s\n",
+                         (long long) layer, (long long) expert, name.c_str());
+            std::abort();   // a wrong answer is worse than a stopped engine (the server restarts it)
+        }
+    }
+    // Trim v2: register the blob's own pages again (it starts on a page and owns its whole stride in the padded layout, and
+    // the trimmed tail was never registered), so the GPU reads it over PCIe (the PCIe share), the adaptive tier and the
+    // prompt stream copy it asynchronously - as before its release.  Refused: it stays an ordinary RAM blob (the CPU pool).
+    // STRATA_ARENA_TRIM_REPIN=0: never.
+    static const bool repin_on = [] { const char* v = std::getenv("STRATA_ARENA_TRIM_REPIN"); return v == nullptr || std::atoi(v) != 0; }();
+    if (repin_on && repin_dev_ && padded_) {
+        const uint64_t span = pad_.stride[(size_t) layer];
+        void* dv = nullptr;
+        if (cudaHostRegister(dst, (size_t) span, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+            if (cudaHostGetDevicePointer(&dv, dst, 0) == cudaSuccess && dv != nullptr) {
+                repin_dev_[idx].store((const uint8_t*) dv, std::memory_order_release);
+                repinned_n_.fetch_add(1);
+            } else {
+                (void) cudaGetLastError();
+                (void) cudaHostUnregister(dst);
+                (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if ((nth & (nth - 1)) == 0 && nth >= 16 && (nth & 0x5555555555555555ll) != 0)   // 16, 64, 256, ...
+        std::fprintf(stderr, "strata: STRATA_ARENA_TRIM: %lld handed-back experts read again so far (%lld registered again)\n",
+                     (long long) nth, (long long) repinned_n_.load());
+    std::atomic_thread_fence(std::memory_order_release);
+    released_[idx] = 0;
+    return dst;
+}
+
 int64_t ArenaExpertSource::pin_range_of(uint64_t off, uint64_t len) const {
     // last range starting at or before the blob; it must also end after it (a blob is inside ONE range: merged
     // neighbours are contiguous, and a blob split by a trimmed page is reported unpinned - the safe answer)
@@ -7013,7 +7448,8 @@ bool ArenaExpertSource::pcie_layer(int64_t layer) const {
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0;   // the whole blob inside ONE registered range
+    if (ranges_)   // the whole blob inside ONE registered range, or (trim v2) a re-read blob registered on its own
+        return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0 || repin_alias(layer, expert) != nullptr;
     return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
 }
 
@@ -7023,7 +7459,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
         const auto& rl = strata::kernels::cpu::expert_layout();
         const uint64_t off = arena_off(layer, expert);
         const int64_t i = pin_range_of(off, rl.blob_bytes(layer));
-        return i < 0 ? nullptr : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
+        return i < 0 ? repin_alias(layer, expert) : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
     }
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
     const auto& lay = strata::kernels::cpu::expert_layout();
@@ -7039,6 +7475,7 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
     reads_.fetch_add(1, std::memory_order_relaxed);
+    if (!released_.empty() && released_[(size_t) idx]) return reread(layer, expert);   // STRATA_ARENA_TRIM
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
     return base_ + arena_off(layer, expert);
@@ -7048,6 +7485,7 @@ const uint8_t* ArenaExpertSource::blob_at(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
+    if (!released_.empty() && released_[(size_t) idx]) return reread(layer, expert);   // STRATA_ARENA_TRIM
     return base_ + arena_off(layer, expert);   // (the padded layout of pin by need too)
 }
 

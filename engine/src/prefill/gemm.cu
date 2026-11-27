@@ -1151,6 +1151,56 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#if defined(__HIPCC__)
+namespace {
+// STRATA_PF_SMALLN=1 (2026-11-09, opt-in; gfx906's FP16 prompt path): a product with at most 8 outputs per row (the
+// hyper-connection inject 10240 -> 4, the shared expert's gate 2560 -> 1) ran as a 64-row rocBLAS tile - the weight
+// converted to FP16, 16x the outputs computed, an FP16 result widened again (3.6 ms of an 8192-token chunk for 4
+// outputs).  Here one block per row of X: FP32 sums of the exact fp16 x bf16 products, the BF16 weight read as it is,
+// the FP32 result written directly (no FP16 rounding of the output: the same sum in another order, more precise).
+template <int NMAX>
+__global__ void __launch_bounds__(256) smalln_f16_kernel(const __half* __restrict__ X, int64_t ldx,
+                                                          const uint16_t* __restrict__ W, float* __restrict__ Y,
+                                                          int64_t ldy, int N, int K) {
+    const int64_t t = blockIdx.x;
+    const __half* x = X + t * ldx;
+    float acc[NMAX];
+#pragma unroll
+    for (int n = 0; n < NMAX; ++n) acc[n] = 0.0f;
+    for (int k = 2 * (int) threadIdx.x; k < K; k += 512) {
+        const __half2 xv = *reinterpret_cast<const __half2*>(x + k);
+        const float x0 = __low2float(xv), x1 = __high2float(xv);
+#pragma unroll
+        for (int n = 0; n < NMAX; ++n)
+            if (n < N) {
+                const uint32_t wv = *reinterpret_cast<const uint32_t*>(W + (int64_t) n * K + k);
+                acc[n] = fmaf(x0, __uint_as_float(wv << 16), acc[n]);
+                acc[n] = fmaf(x1, __uint_as_float(wv & 0xffff0000u), acc[n]);
+            }
+    }
+    __shared__ float red[4][NMAX];
+#pragma unroll
+    for (int n = 0; n < NMAX; ++n) {
+        float v = acc[n];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+        if ((threadIdx.x & 63) == 0) red[threadIdx.x >> 6][n] = v;
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < N)
+        Y[t * ldy + threadIdx.x] = (red[0][threadIdx.x] + red[1][threadIdx.x]) + (red[2][threadIdx.x] + red[3][threadIdx.x]);
+}
+bool smalln_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_SMALLN");
+        const bool o = v != nullptr && v[0] == '1';
+        if (o) std::fprintf(stderr, "strata prefill: STRATA_PF_SMALLN=1: products of <= 8 outputs a row in one pass (FP32 sums)\n");
+        return o;
+    }();
+    return on;
+}
+}  // namespace
+#endif
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
@@ -1168,6 +1218,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
 #if defined(__HIPCC__)
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
+        if (N <= 8 && beta == 0.0f && K % 2 == 0 && (ldx == 0 || ldx % 2 == 0) && T < 2147483647LL && smalln_on() &&
+            (reinterpret_cast<uintptr_t>(X) & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 3) == 0) {
+            if (N <= 4) smalln_f16_kernel<4><<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>((const __half*) X, ldx > 0 ? ldx : K, W, Y, ldy, (int) N, (int) K);
+            else smalln_f16_kernel<8><<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>((const __half*) X, ldx > 0 ? ldx : K, W, Y, ldy, (int) N, (int) K);
+            return;
+        }
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);

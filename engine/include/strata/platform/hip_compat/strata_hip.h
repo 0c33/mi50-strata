@@ -69,6 +69,8 @@
 // counterpart constant, so spell it out (the carveout attribute takes an int percentage).
 #define cudaSharedmemCarveoutMaxShared 100
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
+// peer_experts.cpp asks whether a GPU pair has native P2P atomics and reads a device's PCI bus id (upstream #2666).
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
@@ -78,6 +80,8 @@
 
 // ---- runtime: functions ----------------------------------------------------------------------------------
 #define cudaGetErrorString hipGetErrorString
+#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaGetErrorName hipGetErrorName
 #define cudaGetLastError hipGetLastError
 #define cudaPeekAtLastError hipPeekAtLastError

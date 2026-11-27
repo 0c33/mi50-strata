@@ -17,6 +17,12 @@
 #include "ink_vision.h"
 #include "ink_hip_ops.hip.h"
 #include "ink_hip_tree.hip.h"
+#include "ink_hip_gfx906.hip.h"
+#include "ink_hip_gfx906_dec.hip.h"  // Build B: gfx906 decode expert GEMVs
+#include "ink_hip_gfx906_trunk.hip.h"  // Build F: gfx906 B=1 trunk kernels
+#include "ink_hip_gfx906_q8.hip.h"  // Build D: gfx906 Q8_0 decode trunk GEMVs
+#include "ink_hip_gfx906_attn.hip.h"  // Build C: gfx906 flash-decoding (long context, B<=4)
+#include "ink_hip_gfx906_fa.hip.h"    // Strata-GFX906: tiled flash-attention for prompt chunks
 #include "ink_hip_blaslt.hpp"
 #include "ink_hip_hybrid.hpp"
 #include "strata/hip_uma_guard.hpp"
@@ -44,6 +50,30 @@ using namespace strata::inkling2;
 using namespace strata::inkling2::hip;
 using namespace strata::hip_uma;
 using namespace strata::quant::sk;
+
+// Debug switch (2026-11-23): INK_HIP_VERIFY_UPLOAD=1 reads every uploaded expert body back and compares it with the
+// host bytes. EP2 gives wrong logits once card 1 holds more than ~4 GiB of experts (split 0.25 OK, 0.35 wrong); this
+// tells whether the bytes in VRAM are wrong (upload) or the kernels address them wrongly.
+static void ink_verify_upload(const char* tag, int card, const uint8_t* arena, size_t off, const std::vector<uint8_t>& src,
+                              size_t dir_bytes) {
+    static const bool on = std::getenv("INK_HIP_VERIFY_UPLOAD") && std::atoi(std::getenv("INK_HIP_VERIFY_UPLOAD")) != 0;
+    if (!on) return;
+    static size_t n_ok[2] = {0, 0}, n_bad[2] = {0, 0}, n_size[2] = {0, 0};
+    if (src.size() > ((dir_bytes + 63u) & ~size_t(63u)) && n_size[card & 1]++ < 5)
+        std::fprintf(stderr, "[ink-verify] %s card=%d OVERRUN body=%zu > slot=%zu (dir body_bytes)\n", tag, card, src.size(), dir_bytes);
+    std::vector<uint8_t> back(src.size());
+    if (hipMemcpy(back.data(), arena + off, src.size(), hipMemcpyDeviceToHost) != hipSuccess) {
+        std::fprintf(stderr, "[ink-verify] %s card=%d off=%.3f GiB: D2H failed\n", tag, card, off / 1073741824.0);
+        return;
+    }
+    const bool same = std::memcmp(back.data(), src.data(), src.size()) == 0;
+    (same ? n_ok : n_bad)[card & 1]++;
+    if (!same && n_bad[card & 1] <= 5)
+        std::fprintf(stderr, "[ink-verify] %s card=%d MISMATCH off=%.3f GiB bytes=%zu\n", tag, card, off / 1073741824.0, src.size());
+    if (((n_ok[card & 1] + n_bad[card & 1]) % 256) == 0)
+        std::fprintf(stderr, "[ink-verify] %s card=%d checked=%zu bad=%zu last_off=%.3f GiB\n", tag, card,
+                     n_ok[card & 1] + n_bad[card & 1], n_bad[card & 1], off / 1073741824.0);
+}
 
 struct DeviceMemoryInfo {
     char device_name[256]{};
@@ -850,6 +880,58 @@ public:
             }
         }
 
+        // Strata-GFX906 Build D: upload the GGUF's raw Q8_0 trunk rows next to the bf16 copies for the gfx906 B=1 GEMVs
+        // (half the bytes, no bf16 rounding). Same row order as trunk_qkvrg_: [wq; wr; gate; wk; wv].
+        if (hip::ink906::q8::on() && hip::ink906::trunk_on() && model.gguf_adapter && !model.gguf_adapter->q8_raw.empty()) {
+            const auto& q8r = model.gguf_adapter->q8_raw;
+            auto upload_rows = [&](GpuBuffer& dst, const std::vector<std::string>& keys) -> bool {
+                size_t tot = 0;
+                for (const auto& k : keys) {
+                    auto it = q8r.find(k);
+                    if (it == q8r.end()) return false;
+                    tot += it->second.row_bytes * static_cast<size_t>(it->second.rows);
+                }
+                if (alloc_gpu_buffer(dst, tot + 256, mem_info_.is_uma) != hipSuccess) return false;  // +256: aligned dword reads
+                size_t off = 0;
+                std::vector<uint8_t> pl;
+                for (const auto& k : keys) {
+                    const auto& r = q8r.at(k);
+                    const size_t nb = r.row_bytes * static_cast<size_t>(r.rows);
+                    // Repack each row planar: [q: cols int8][d: cols/32 fp16] (ink_hip_gfx906_q8.hip.h, coalesced loads).
+                    const size_t nblk = static_cast<size_t>(r.cols / 32);
+                    pl.resize(nb);
+                    for (int64_t rr = 0; rr < r.rows; ++rr) {
+                        const uint8_t* src = r.ptr + static_cast<size_t>(rr) * r.row_bytes;
+                        uint8_t* dq = pl.data() + static_cast<size_t>(rr) * r.row_bytes;
+                        uint8_t* dd = dq + static_cast<size_t>(r.cols);
+                        for (size_t b = 0; b < nblk; ++b) {
+                            std::memcpy(dd + 2 * b, src + 34 * b, 2);
+                            std::memcpy(dq + 32 * b, src + 34 * b + 2, 32);
+                        }
+                    }
+                    if (hipMemcpy(dst.dev_ptr + off, pl.data(), nb, hipMemcpyHostToDevice) != hipSuccess) { free_gpu_buffer(dst); return false; }
+                    off += nb;
+                }
+                return true;
+            };
+            trunk_qkvrg_q8_.assign(c_.n_phys, GpuBuffer{});
+            trunk_wo_q8_.assign(c_.n_phys, GpuBuffer{});
+            size_t nq = 0, nw = 0, nbytes = 0;
+            for (int il = 0; il < c_.n_phys; ++il) {
+                const std::string pa = "model.llm.layers." + std::to_string(il) + ".attn.";
+                if (trunk_qkvrg_[il].dev_ptr &&
+                    upload_rows(trunk_qkvrg_q8_[il], {pa + "wq_du.weight", pa + "wr_du.weight", pa + "gate_attn.weight",
+                                                      pa + "wk_dv.weight", pa + "wv_dv.weight"})) {
+                    ++nq; nbytes += trunk_qkvrg_q8_[il].bytes;
+                }
+                if (upload_rows(trunk_wo_q8_[il], {pa + "wo_ud.weight"})) { ++nw; nbytes += trunk_wo_q8_[il].bytes; }
+            }
+            const bool ue = upload_rows(unemb_q8_, {"model.llm.unembed.weight"});
+            if (ue) nbytes += unemb_q8_.bytes;
+            std::fprintf(stderr, "[ink906] Q8_0 decode trunk: qkvrg %zu/%d, wo %zu/%d, unembed %s (%.2f GiB)\n", nq, c_.n_phys,
+                         nw, c_.n_phys, ue ? "yes" : "no", static_cast<double>(nbytes) / 1073741824.0);
+        }
+
         // 2. Load embedded DSpark tensors to GPU if present & enabled
         has_dspark_ = opts.enable_dspark && dspark_cfg_.present;
         if (has_dspark_) {
@@ -965,6 +1047,36 @@ public:
                 std::fprintf(stderr, "[ink-hip] native lossless GGUF_RAW GPU kernels active for %zu/%zu experts (zero S_K transcode)\n",
                              n_native_gguf, adj_dir_.size());
             }
+        }
+        // STRATA-INKLING-3 Build A: gfx906 grouped-MoE GEMM (ink_hip_gfx906.hip.h) needs every expert on a code pair
+        // the new kernels implement: gate/up S_K (Q4_K packs as S4_K) and down S_K (S6_K from Q5_0).
+        {
+            auto sk_ok = [](int c) {
+                return (c >= CODE_S2_K && c <= CODE_S5_K) || c == CODE_S6_K || c == CODE_S8_K;
+            };
+            bool ok = !adj_dir_.empty();
+            size_t n_gu = 0, n_dn = 0;
+            for (const auto& e : adj_dir_) {
+                const bool gu_ok = sk_ok(e.gu_code_id);
+                const bool dn_ok = sk_ok(e.dn_code_id);
+                if (!gu_ok || !dn_ok) ok = false;
+                n_gu += gu_ok ? 1 : 0;
+                n_dn += dn_ok ? 1 : 0;
+            }
+            const char* env = std::getenv("STRATA_INK906");
+            const bool env_off = (env && env[0] == '0');
+            hip::ink906::formats_ok_ref() = ok && !env_off;
+            // Build B (decode GEMVs) implements exactly S4_K gate/up + S6_K down; count the real codes.
+            size_t n_s4 = 0, n_s6 = 0;
+            for (const auto& e : adj_dir_) { n_s4 += (e.gu_code_id == CODE_S4_K); n_s6 += (e.dn_code_id == CODE_S6_K); }
+            hip::ink906::dec_formats_ok_ref() = ok && !env_off && n_s4 == adj_dir_.size() && n_s6 == adj_dir_.size();
+            std::fprintf(stderr, "[ink906] decode GEMV: gu S4_K %zu/%zu, dn S6_K %zu/%zu -> %s\n", n_s4, adj_dir_.size(),
+                         n_s6, adj_dir_.size(), hip::ink906::dec_formats_ok_ref() ? "on" : "off");
+            std::fprintf(stderr,
+                         "[ink906] formats: gu=S4_K(Q4_K) %zu/%zu experts, dn=S6_K(Q5_0->S6_K) %zu/%zu "
+                         "-> STRATA_INK906 %s\n",
+                         n_gu, adj_dir_.size(), n_dn, adj_dir_.size(),
+                         hip::ink906::formats_ok() ? "on" : "off");
         }
         const auto& dir = adj_dir_;
         const size_t n_dir = dir.size();
@@ -1103,7 +1215,7 @@ public:
 
         const int tc_threads = transcode::default_transcode_threads();
         if (arena_bytes > 0) {
-            if (!hip_ok(alloc_gpu_buffer(expert_gpu_arena_, arena_bytes, mem_info_.is_uma), "expert GPU arena alloc", err)) {
+            if (!hip_ok(alloc_gpu_buffer(expert_gpu_arena_, arena_bytes + 256, mem_info_.is_uma) /* +256: Build B aligned dword loads read <= 4 B past a body */, "expert GPU arena alloc", err)) {
                 return false;
             }
             if (model.kind == ModelSourceKind::Strata) {
@@ -1145,13 +1257,14 @@ public:
                                     "expert H2D", err)) {
                             return false;
                         }
+                        ink_verify_upload("gpu0", 0, expert_gpu_arena_.dev_ptr, expert_gpu_offset_[idx], bufs[j], dir[idx].body_bytes);
                     }
                 }
             }
         }
         if (ep2_active_ && peer_arena_bytes > 0) {
             if (!hip_ok(hipSetDevice(gpu1_id_), "hipSetDevice peer arena", err)) return false;
-            if (!hip_ok(alloc_gpu_buffer(peer_expert_gpu_arena_, peer_arena_bytes, peer_mem_info_.is_uma), "peer expert GPU arena alloc", err)) {
+            if (!hip_ok(alloc_gpu_buffer(peer_expert_gpu_arena_, peer_arena_bytes + 256, peer_mem_info_.is_uma) /* +256: Build B aligned dword loads read <= 4 B past a body */, "peer expert GPU arena alloc", err)) {
                 (void)hipSetDevice(gpu0_id_);
                 return false;
             }
@@ -1198,6 +1311,7 @@ public:
                             (void)hipSetDevice(gpu0_id_);
                             return false;
                         }
+                        ink_verify_upload("peer", 1, peer_expert_gpu_arena_.dev_ptr, peer_expert_gpu_offset_[idx], bufs[j], dir[idx].body_bytes);
                     }
                 }
             }
@@ -1435,6 +1549,7 @@ public:
         sl.tree_ema_gain = 1.25f;
         sl.tree_cool_rem = 0;
         clear_slot_sconv(slot);
+        drop_prompt_ckpt(slot);   // Strata-GFX906: the slot starts over, so its prompt checkpoint no longer applies
     }
 
     void snapshot_slot(int slot) override {
@@ -1509,6 +1624,170 @@ public:
             sl.has_snap = false;
             sl.sconv_rec_n = 0;
         }
+    }
+
+    // ---- Strata-GFX906: the prompt-end conversation checkpoint (#6627) on HIP, as the CPU and CUDA backends have it ----
+    // Upstream's HIP backend had none (ink_backend.h stubs return false), so a chat's next turn was never reused: its
+    // re-rendered history drops the reply's thinking, so the held stream never matches, and every turn re-read the whole
+    // conversation (2026-11-24 logs: 4,385 tokens in 32 s for a 76-token follow-up). Saved at seq_len (the prompt minus its
+    // last token, ink_serve.h): the slot's ShortConv rows (48 visits, ~1.9 MB, kept on the device) and its SWA KV rings
+    // (40 visits x 16 pages of 64 tokens, the ring page is (p % swa_win) >> 6; host-pinned, ~84 MB FP8 / 168 MB FP16).
+    // Global KV is append-only and paged per slot, so [0, seq_len) is still intact when the next turn resumes there.
+    // STRATA_INK906_CKPT=0 turns it off.
+    struct PromptCkpt {
+        bool valid = false;
+        int seq_len = 0;
+        GpuBuffer sc_k, sc_v, sc_attn, sc_mlp;
+        uint8_t* h_swa = nullptr;
+        size_t h_swa_bytes = 0;
+        std::vector<uint8_t> present;   // [pool * pages + lp]
+    };
+    std::vector<PromptCkpt> prompt_ckpts_;
+
+    static bool ckpt_on() {
+        static const bool v = [] { const char* e = std::getenv("STRATA_INK906_CKPT"); return !(e && e[0] == '0'); }();
+        return v;
+    }
+    static size_t ckpt_page_bytes(const VisitKvPool& p) {
+        const size_t page_b = static_cast<size_t>(kKvPageTokens) * p.kv_dim * (p.is_fp8 ? 1u : 2u);
+        return 2u * page_b + (p.is_fp8 ? 2u * kKvPageTokens * sizeof(float) : 0u);
+    }
+    int ckpt_pages() const { return (c_.swa_win + kKvPageTokens - 1) / kKvPageTokens; }
+    void drop_prompt_ckpt(int slot) {
+        if (slot >= 0 && slot < static_cast<int>(prompt_ckpts_.size())) prompt_ckpts_[slot].valid = false;
+    }
+    void release_prompt_ckpts() {
+        for (auto& ck : prompt_ckpts_) {
+            free_gpu_buffer(ck.sc_k); free_gpu_buffer(ck.sc_v); free_gpu_buffer(ck.sc_attn); free_gpu_buffer(ck.sc_mlp);
+            if (ck.h_swa) { (void)hipHostFree(ck.h_swa); ck.h_swa = nullptr; }
+            ck.h_swa_bytes = 0;
+            ck.valid = false;
+        }
+        prompt_ckpts_.clear();
+    }
+
+    bool save_prompt_checkpoint(int slot, int seq_len) override {
+        if (!ckpt_on() || slot < 0 || slot >= max_slots_ || !slots_[slot].allocated || seq_len <= 0) return false;
+        if (prompt_ckpts_.size() < static_cast<size_t>(max_slots_)) prompt_ckpts_.resize(max_slots_);
+        auto& ck = prompt_ckpts_[slot];
+        ck.valid = false;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const size_t kv_rows = static_cast<size_t>(c_.n_visits) * 3u * kv_dim * sizeof(uint16_t);
+        const size_t h_rows = static_cast<size_t>(c_.n_visits) * 3u * c_.hidden * sizeof(uint16_t);
+        if (!ck.sc_k.dev_ptr) {
+            if (alloc_gpu_buffer(ck.sc_k, kv_rows, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_v, kv_rows, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_attn, h_rows, mem_info_.is_uma) != hipSuccess ||
+                alloc_gpu_buffer(ck.sc_mlp, h_rows, mem_info_.is_uma) != hipSuccess) {
+                free_gpu_buffer(ck.sc_k); free_gpu_buffer(ck.sc_v); free_gpu_buffer(ck.sc_attn); free_gpu_buffer(ck.sc_mlp);
+                (void)hipGetLastError();
+                return false;
+            }
+        }
+        k_sconv_snapshot_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr), reinterpret_cast<const uint16_t*>(d_sconv_v_all_.dev_ptr),
+            reinterpret_cast<uint16_t*>(ck.sc_k.dev_ptr), reinterpret_cast<uint16_t*>(ck.sc_v.dev_ptr),
+            slot, max_slots_, c_.n_visits, kv_dim);
+        k_sconv_snapshot_pair<<<dim3((c_.hidden + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(d_sconv_attn_all_.dev_ptr), reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+            reinterpret_cast<uint16_t*>(ck.sc_attn.dev_ptr), reinterpret_cast<uint16_t*>(ck.sc_mlp.dev_ptr),
+            slot, max_slots_, c_.n_visits, c_.hidden);
+        const int n_pools = static_cast<int>(swa_pools_.size());
+        const int lps = ckpt_pages();
+        size_t need = 0;
+        for (const auto& pl : swa_pools_) need += static_cast<size_t>(lps) * ckpt_page_bytes(pl);
+        if (ck.h_swa_bytes < need) {
+            if (ck.h_swa) { (void)hipStreamSynchronize(stream_); (void)hipHostFree(ck.h_swa); ck.h_swa = nullptr; ck.h_swa_bytes = 0; }
+            if (hipHostMalloc(reinterpret_cast<void**>(&ck.h_swa), need, hipHostMallocDefault) != hipSuccess) {
+                ck.h_swa = nullptr;
+                (void)hipGetLastError();
+                return false;
+            }
+            ck.h_swa_bytes = need;
+        }
+        ck.present.assign(static_cast<size_t>(n_pools) * lps, 0);
+        size_t off = 0;
+        for (int i = 0; i < n_pools; ++i) {
+            const auto& pl = swa_pools_[i];
+            const size_t page_b = static_cast<size_t>(kKvPageTokens) * pl.kv_dim * (pl.is_fp8 ? 1u : 2u);
+            const size_t sc_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+            for (int lp = 0; lp < lps; ++lp, off += ckpt_page_bytes(pl)) {
+                if (lp >= pl.max_pages_per_slot) continue;
+                const int phys = pl.h_pt[static_cast<size_t>(slot) * pl.max_pages_per_slot + lp];
+                if (phys < 0 || phys >= pl.cap_pages) continue;
+                uint8_t* dst = ck.h_swa + off;
+                const size_t po = static_cast<size_t>(phys);
+                if (hipMemcpyAsync(dst, pl.k_pool.dev_ptr + po * page_b, page_b, hipMemcpyDefault, stream_) != hipSuccess ||
+                    hipMemcpyAsync(dst + page_b, pl.v_pool.dev_ptr + po * page_b, page_b, hipMemcpyDefault, stream_) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return false;
+                }
+                if (pl.is_fp8 && (hipMemcpyAsync(dst + 2 * page_b, pl.k_scales.dev_ptr + po * sc_b, sc_b, hipMemcpyDefault, stream_) != hipSuccess ||
+                                  hipMemcpyAsync(dst + 2 * page_b + sc_b, pl.v_scales.dev_ptr + po * sc_b, sc_b, hipMemcpyDefault, stream_) != hipSuccess)) {
+                    (void)hipGetLastError();
+                    return false;
+                }
+                ck.present[static_cast<size_t>(i) * lps + lp] = 1;
+            }
+        }
+        ck.seq_len = seq_len;
+        ck.valid = true;
+        return true;
+    }
+
+    bool restore_prompt_checkpoint(int slot, int seq_len) override {
+        if (!ckpt_on() || slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return false;
+        if (slot >= static_cast<int>(prompt_ckpts_.size())) return false;
+        auto& ck = prompt_ckpts_[slot];
+        if (!ck.valid || ck.seq_len != seq_len || !ck.h_swa || !ck.sc_k.dev_ptr) return false;
+        const int n_pools = static_cast<int>(swa_pools_.size());
+        const int lps = ckpt_pages();
+        if (ck.present.size() != static_cast<size_t>(n_pools) * lps) return false;
+        std::string err;
+        for (int i = 0; i < n_pools; ++i)        // pages first: a grow may move a pool, so copy with fresh pointers below
+            for (int lp = 0; lp < lps; ++lp)
+                if (ck.present[static_cast<size_t>(i) * lps + lp] && !swa_pools_[i].ensure_page(slot, lp, stream_, err)) return false;
+        size_t off = 0;
+        for (int i = 0; i < n_pools; ++i) {
+            auto& pl = swa_pools_[i];
+            const size_t page_b = static_cast<size_t>(kKvPageTokens) * pl.kv_dim * (pl.is_fp8 ? 1u : 2u);
+            const size_t sc_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+            for (int lp = 0; lp < lps; ++lp, off += ckpt_page_bytes(pl)) {
+                if (!ck.present[static_cast<size_t>(i) * lps + lp]) continue;
+                const int phys = pl.h_pt[static_cast<size_t>(slot) * pl.max_pages_per_slot + lp];
+                if (phys < 0 || phys >= pl.cap_pages) return false;
+                const uint8_t* src = ck.h_swa + off;
+                const size_t po = static_cast<size_t>(phys);
+                if (hipMemcpyAsync(pl.k_pool.dev_ptr + po * page_b, src, page_b, hipMemcpyDefault, stream_) != hipSuccess ||
+                    hipMemcpyAsync(pl.v_pool.dev_ptr + po * page_b, src + page_b, page_b, hipMemcpyDefault, stream_) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return false;
+                }
+                if (pl.is_fp8 && (hipMemcpyAsync(pl.k_scales.dev_ptr + po * sc_b, src + 2 * page_b, sc_b, hipMemcpyDefault, stream_) != hipSuccess ||
+                                  hipMemcpyAsync(pl.v_scales.dev_ptr + po * sc_b, src + 2 * page_b + sc_b, sc_b, hipMemcpyDefault, stream_) != hipSuccess)) {
+                    (void)hipGetLastError();
+                    return false;
+                }
+            }
+        }
+        // ShortConv rows back: keep_steps = 0 copies the snapshot exactly (the rec pointers are not read)
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        k_sconv_rollback_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(ck.sc_k.dev_ptr), reinterpret_cast<const uint16_t*>(ck.sc_k.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr),
+            reinterpret_cast<const uint16_t*>(ck.sc_v.dev_ptr), reinterpret_cast<const uint16_t*>(ck.sc_v.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr), slot, max_slots_, c_.n_visits, 0, kv_dim);
+        k_sconv_rollback_pair<<<dim3((c_.hidden + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(ck.sc_attn.dev_ptr), reinterpret_cast<const uint16_t*>(ck.sc_attn.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
+            reinterpret_cast<const uint16_t*>(ck.sc_mlp.dev_ptr), reinterpret_cast<const uint16_t*>(ck.sc_mlp.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr), slot, max_slots_, c_.n_visits, 0, c_.hidden);
+        auto& sl = slots_[slot];
+        sl.seq_len = seq_len;
+        sl.has_snap = false;
+        sl.sconv_rec_n = 0;
+        sl.dspark_len = 0;      // the drafter's context is not part of the checkpoint: it refills from here
+        return true;
     }
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
@@ -1800,7 +2079,10 @@ public:
         if (c_.head_dim > 128 || c_.d_rel > 16 || (c_.rel_extent & 3) != 0) return 0;
         if (static_cast<int>(dspark_qkv_.size()) != dspark_cfg_.n_layers ||
             dspark_qkv_[0].dev_ptr == nullptr || dspark_gu_[0].dev_ptr == nullptr) return 0;
-        for (bool ok_l : layer_all_gpu_) if (!ok_l) return 0;
+        // Strata-GFX906: a layer whose experts are split across both cards (EP2) is fine too; the tree verify runs its
+        // experts on both cards (tree_ep2_moe).
+        for (size_t il = 0; il < layer_all_gpu_.size(); ++il)
+            if (!layer_all_gpu_[il] && !(ep2_active_ && il < layer_all_ep2_.size() && layer_all_ep2_[il])) return 0;
 
         const int D = dspark_cfg_.hidden;
         const int H = dspark_cfg_.n_head;
@@ -2728,6 +3010,9 @@ private:
         size_t tot = expert_gpu_arena_.bytes + d_exp_stage_.bytes + d_exp_w13_f16_.bytes + d_exp_w2_f16_.bytes;
         tot += hybrid_.allocated_bytes();
         for (const auto& b : trunk_qkvrg_) tot += b.bytes;
+        for (const auto& b : trunk_qkvrg_q8_) tot += b.bytes;
+        for (const auto& b : trunk_wo_q8_) tot += b.bytes;
+        tot += unemb_q8_.bytes;
         for (const auto& kv : trunk_bf16_) tot += kv.second.bytes;
         for (const auto& kv : trunk_f32_) tot += kv.second.bytes;
         for (const auto& kv : packed_trunk_) tot += kv.second.buf.bytes;
@@ -2752,12 +3037,24 @@ private:
         };
         if (!re0(sc_peer_moe_out_, static_cast<size_t>(B) * D * sizeof(float))) return false;
 
+        const bool use_pack = pack_ep2() && !ep2_p2p_;
+        const size_t pack_x_bytes = static_cast<size_t>(B) * D * sizeof(half_t);
+        const size_t pack_p_bytes = tot_pairs * sizeof(int32_t);  // ids and ws have the same element size
+        const size_t pack_bytes = pack_x_bytes + 2 * pack_p_bytes;
+        if (use_pack && !re0(sc_ep_packed_g0_, pack_bytes)) return false;
+
         if (!ep2_p2p_) {
             if (h_ep_x_f16_) { (void)hipHostFree(h_ep_x_f16_); h_ep_x_f16_ = nullptr; }
             if (h_ep_ids_)   { (void)hipHostFree(h_ep_ids_);   h_ep_ids_ = nullptr; }
             if (h_ep_ws_)    { (void)hipHostFree(h_ep_ws_);    h_ep_ws_ = nullptr; }
             if (h_ep_y1_)    { (void)hipHostFree(h_ep_y1_);    h_ep_y1_ = nullptr; }
-            if (!hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_x_f16_), static_cast<size_t>(B) * D * sizeof(half_t), hipHostMallocDefault), "ep2 host x", err) ||
+            if (h_ep_packed_) { (void)hipHostFree(h_ep_packed_); h_ep_packed_ = nullptr; }
+            if (use_pack) {
+                if (!hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_packed_), pack_bytes, hipHostMallocDefault), "ep2 host packed", err) ||
+                    !hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_y1_), static_cast<size_t>(B) * D * sizeof(float), hipHostMallocDefault), "ep2 host y1", err)) {
+                    return false;
+                }
+            } else if (!hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_x_f16_), static_cast<size_t>(B) * D * sizeof(half_t), hipHostMallocDefault), "ep2 host x", err) ||
                 !hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_ids_),   tot_pairs * sizeof(int32_t), hipHostMallocDefault), "ep2 host ids", err) ||
                 !hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_ws_),    tot_pairs * sizeof(float), hipHostMallocDefault), "ep2 host ws", err) ||
                 !hip_ok(hipHostMalloc(reinterpret_cast<void**>(&h_ep_y1_),    static_cast<size_t>(B) * D * sizeof(float), hipHostMallocDefault), "ep2 host y1", err)) {
@@ -2771,6 +3068,7 @@ private:
             return hip_ok(alloc_gpu_buffer(b, bytes, peer_mem_info_.is_uma), "ep2 g1 scratch", err);
         };
         const bool ok =
+            (!use_pack || re1(peer_sc_ep_packed_, pack_bytes)) &&
             re1(peer_sc_mlp_f16_,    static_cast<size_t>(B) * D * sizeof(half_t)) &&
             re1(peer_sc_topk_ids_,   tot_pairs * sizeof(int32_t)) &&
             re1(peer_sc_topk_w_,     tot_pairs * sizeof(float)) &&
@@ -2788,6 +3086,27 @@ private:
     }
 
     // Launch GPU 1 peer experts asynchronously on peer_stream_ (overlaps with GPU 0 experts on stream_!).
+    // Strata-GFX906 Build E (STRATA_INK906_ASYNC=1): the two cards hand off through events instead of host waits.
+    // Opt-in: +7 % decode measured at a 40 W cap, but its decode gate gave KLD 0.0079 where Build D gave 0.0054 with the
+    // same math. It stays off until a repeatability check (same binary, async off/on) rules out a race.
+    static bool ep2_async() {
+        static const bool v = [] {
+            const char* e = std::getenv("STRATA_INK906_ASYNC");
+            return e && e[0] != '0' && hip::ink906::trunk_on();
+        }();
+        return v;
+    }
+
+    // F3.2: pack the EP2 handoff payload (x fp16, ids i32, ws fp32) into one buffer, so the no-P2P path issues
+    // one D2H + one H2D per visit instead of three of each. Default off: the old path stays byte-identical.
+    static bool pack_ep2() {
+        static const bool v = [] {
+            const char* e = std::getenv("STRATA_INK906_PACK");
+            return e ? (e[0] != '0') : true;  // F3.2 measured +3.4 % decode; STRATA_INK906_PACK=0 restores the old path
+        }();
+        return v;
+    }
+
     bool launch_peer_moe_async(int ip, int B, const half_t* mlpf16_g0, const int32_t* tk_i_g0, const float* tk_w_g0, std::string& err) {
         if (!ensure_peer_scratch(B, err)) return false;
         const int D = c_.hidden;
@@ -2797,6 +3116,7 @@ private:
         const size_t w_bytes = static_cast<size_t>(tot_pairs) * sizeof(float);
         const size_t y_bytes = static_cast<size_t>(B) * D * sizeof(float);
 
+        bool use_pack = false;  // F3.2: set only when the caller produced (x, ids, ws) in sc_ep_packed_g0_
         if (ep2_p2p_) {
             if (!hip_ok(hipEventRecord(ev_g0_to_g1_, stream_), "ep2 rec g0", err)) return false;
             if (!hip_ok(hipSetDevice(gpu1_id_), "ep2 set g1", err)) return false;
@@ -2809,14 +3129,36 @@ private:
                 (void)hipSetDevice(gpu0_id_); return false;
             }
         } else {
-            if (!hip_ok(hipMemcpyAsync(h_ep_x_f16_, mlpf16_g0, x_bytes, hipMemcpyDeviceToHost, stream_), "ep2 d2h x", err) ||
+            // The tree-verify path still writes the three separate scratch buffers; only forward_batch uses the
+            // packed layout, so fall back there instead of copying stale data.
+            use_pack = pack_ep2() && mlpf16_g0 == reinterpret_cast<const half_t*>(sc_ep_packed_g0_.dev_ptr);
+            const size_t pack_bytes = x_bytes + idx_bytes + w_bytes;
+            if (use_pack) {
+                if (!hip_ok(hipMemcpyAsync(h_ep_packed_, sc_ep_packed_g0_.dev_ptr, pack_bytes,
+                                           hipMemcpyDeviceToHost, stream_), "ep2 d2h packed", err)) return false;
+            } else if (!hip_ok(hipMemcpyAsync(h_ep_x_f16_, mlpf16_g0, x_bytes, hipMemcpyDeviceToHost, stream_), "ep2 d2h x", err) ||
                 !hip_ok(hipMemcpyAsync(h_ep_ids_, tk_i_g0, idx_bytes, hipMemcpyDeviceToHost, stream_), "ep2 d2h ids", err) ||
-                !hip_ok(hipMemcpyAsync(h_ep_ws_, tk_w_g0, w_bytes, hipMemcpyDeviceToHost, stream_), "ep2 d2h ws", err) ||
-                !hip_ok(hipStreamSynchronize(stream_), "ep2 sync g0->h", err)) {
+                !hip_ok(hipMemcpyAsync(h_ep_ws_, tk_w_g0, w_bytes, hipMemcpyDeviceToHost, stream_), "ep2 d2h ws", err)) {
+                return false;
+            }
+            // Strata-GFX906 Build E: card 1 waits on card 0's copies on the GPU (cross-device event) instead of the host
+            // blocking in hipStreamSynchronize twice per layer visit (48 visits/token). STRATA_INK906_ASYNC=0: old path.
+            const bool async_ep2 = ep2_async();
+            if (async_ep2) {
+                if (!hip_ok(hipEventRecord(ev_g0_to_g1_, stream_), "ep2 rec g0 (async)", err)) return false;
+            } else if (!hip_ok(hipStreamSynchronize(stream_), "ep2 sync g0->h", err)) {
                 return false;
             }
             if (!hip_ok(hipSetDevice(gpu1_id_), "ep2 set g1 bounce", err)) return false;
-            if (!hip_ok(hipMemcpyAsync(peer_sc_mlp_f16_.dev_ptr, h_ep_x_f16_, x_bytes, hipMemcpyHostToDevice, peer_stream_), "ep2 h2d x", err) ||
+            if (async_ep2 && !hip_ok(hipStreamWaitEvent(peer_stream_, ev_g0_to_g1_, 0), "ep2 wait g0 (async)", err)) {
+                (void)hipSetDevice(gpu0_id_); return false;
+            }
+            if (use_pack) {
+                if (!hip_ok(hipMemcpyAsync(peer_sc_ep_packed_.dev_ptr, h_ep_packed_, pack_bytes,
+                                           hipMemcpyHostToDevice, peer_stream_), "ep2 h2d packed", err)) {
+                    (void)hipSetDevice(gpu0_id_); return false;
+                }
+            } else if (!hip_ok(hipMemcpyAsync(peer_sc_mlp_f16_.dev_ptr, h_ep_x_f16_, x_bytes, hipMemcpyHostToDevice, peer_stream_), "ep2 h2d x", err) ||
                 !hip_ok(hipMemcpyAsync(peer_sc_topk_ids_.dev_ptr, h_ep_ids_, idx_bytes, hipMemcpyHostToDevice, peer_stream_), "ep2 h2d ids", err) ||
                 !hip_ok(hipMemcpyAsync(peer_sc_topk_w_.dev_ptr, h_ep_ws_, w_bytes, hipMemcpyHostToDevice, peer_stream_), "ep2 h2d ws", err)) {
                 (void)hipSetDevice(gpu0_id_); return false;
@@ -2824,18 +3166,20 @@ private:
         }
 
         const GpuExpertDesc* p_exps = reinterpret_cast<const GpuExpertDesc*>(peer_d_layer_exps_[ip].dev_ptr);
-        const half_t*  p_x   = reinterpret_cast<const half_t*>(peer_sc_mlp_f16_.dev_ptr);
-        const int32_t* p_tki = reinterpret_cast<const int32_t*>(peer_sc_topk_ids_.dev_ptr);
-        const float*   p_tkw = reinterpret_cast<const float*>(peer_sc_topk_w_.dev_ptr);
+        const char* pk = reinterpret_cast<const char*>(peer_sc_ep_packed_.dev_ptr);
+        const half_t*  p_x   = use_pack ? reinterpret_cast<const half_t*>(pk)
+                                        : reinterpret_cast<const half_t*>(peer_sc_mlp_f16_.dev_ptr);
+        const int32_t* p_tki = use_pack ? reinterpret_cast<const int32_t*>(pk + x_bytes)
+                                        : reinterpret_cast<const int32_t*>(peer_sc_topk_ids_.dev_ptr);
+        const float*   p_tkw = use_pack ? reinterpret_cast<const float*>(pk + x_bytes + idx_bytes)
+                                        : reinterpret_cast<const float*>(peer_sc_topk_w_.dev_ptr);
         half_t*        p_act = reinterpret_cast<half_t*>(peer_sc_moe_act_.dev_ptr);
         float*         p_by  = reinterpret_cast<float*>(peer_sc_bucket_y_.dev_ptr);
         float*         p_out = reinterpret_cast<float*>(peer_sc_moe_out_.dev_ptr);
 
         if (B <= 4) {
-            k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, tot_pairs), 256, 0, peer_stream_>>>(
-                p_exps, p_tki, p_x, p_act, B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
-            k_moe_direct_w2_par<<<dim3((D + 7) / 8, tot_pairs), 256, 0, peer_stream_>>>(
-                p_exps, p_tki, p_act, p_by, B, c_.top_k, D, c_.inter);
+            hip::ink906::direct_w13(p_exps, p_tki, p_x, p_act, B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb, peer_stream_);
+            hip::ink906::direct_w2(p_exps, p_tki, p_act, p_by, B, c_.top_k, D, c_.inter, peer_stream_);
             k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, peer_stream_>>>(
                 p_by, p_tkw, p_out, B, c_.top_k, D);
         } else {
@@ -2868,10 +3212,10 @@ private:
                         p_exps, p_off, p_act, p_by, D, c_.inter);
                 }
             } else {
-                k_moe_grouped_w13_situ<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, peer_stream_>>>(
-                    p_exps, p_off, p_btk, p_x, p_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                k_moe_grouped_w2<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, peer_stream_>>>(
-                    p_exps, p_off, p_act, p_by, D, c_.inter);
+                hip::ink906::grouped_w13(p_exps, p_off, p_btk, p_x, p_act, D, c_.inter, c_.situ_beta,
+                                        c_.situ_lb, c_.n_experts, B, c_.top_k, peer_stream_);
+                hip::ink906::grouped_w2(p_exps, p_off, p_act, p_by, D, c_.inter, c_.n_experts, B,
+                                       c_.top_k, peer_stream_);
             }
             k_moe_reduce_buckets_masked<<<dim3((D + 255) / 256, B), 256, 0, peer_stream_>>>(
                 p_exps, p_tki, p_by, p_s2b, p_tkw, p_out, B, c_.top_k, D);
@@ -2892,12 +3236,78 @@ private:
         return hip_ok(hipSetDevice(gpu0_id_), "ep2 restore g0", err);
     }
 
+    // Strata-GFX906: the two-card (EP2) expert step for the DSpark tree verify. The same kernels in the same order as
+    // forward_batch's EP2 path: card 1's experts start first (launch_peer_moe_async), card 0 computes its own resident
+    // experts (direct for B <= 4, grouped + masked reduce above), then card 1's sum is added (finish_peer_moe_add).
+    bool tree_ep2_moe(int ip, int B, const float* mlpin, half_t* mlpf16, const int32_t* tk_i, const float* tk_w,
+                      float* moeout, bool fused_router_f16, const GpuExpertDesc* d_exps, std::string& err) {
+        const int D = c_.hidden;
+        static int dbg_left = [] { const char* e = std::getenv("STRATA_INK906_TREE_DEBUG"); return (e && e[0] == '1') ? 6 : 0; }();
+        if (dbg_left > 0) {
+            --dbg_left;
+            auto dev_of = [](const void* q) -> int {
+                hipPointerAttribute_t a{};
+                return (q && hipPointerGetAttributes(&a, q) == hipSuccess) ? a.device : -9;
+            };
+            fprintf(stderr, "[tree-ep2] ip=%d B=%d scratch_B=%d peer_B=%d dev: tk_i=%d off=%d btk=%d s2b=%d f16=%d act=%d by=%d out=%d exps=%d\n",
+                    ip, B, scratch_B_, peer_scratch_B_, dev_of(tk_i), dev_of(sc_exp_off_.dev_ptr), dev_of(sc_bucket_tok_.dev_ptr),
+                    dev_of(sc_slotk_bidx_.dev_ptr), dev_of(mlpf16), dev_of(sc_moe_act_.dev_ptr), dev_of(sc_bucket_y_.dev_ptr),
+                    dev_of(moeout), dev_of(d_exps));
+        }
+        if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+        if (!launch_peer_moe_async(ip, B, mlpf16, tk_i, tk_w, err)) return false;
+        if (B <= 4) {
+            hip::ink906::direct_w13(d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb, stream_);
+            float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
+            hip::ink906::direct_w2(d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                y_part, B, c_.top_k, D, c_.inter, stream_);
+            k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(y_part, tk_w, moeout, B, c_.top_k, D);
+        } else {
+            int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
+            int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
+            int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
+            int32_t* d_s2b = reinterpret_cast<int32_t*>(sc_slotk_bidx_.dev_ptr);
+            half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
+            float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
+            const int tot_pairs = B * c_.top_k;
+            if (B >= 16) {
+                (void)hipMemsetAsync(d_off, 0, 129 * sizeof(int32_t), stream_);
+                const int cblks = std::min(64, (tot_pairs + 255) / 256);
+                k_moe_count_buckets<<<cblks, 256, 0, stream_>>>(tk_i, d_off, tot_pairs);
+                k_moe_prefix_buckets<<<1, 128, 0, stream_>>>(d_off, d_off, d_cur);
+                k_moe_scatter_buckets<<<(tot_pairs + 255) / 256, 256, 0, stream_>>>(tk_i, d_cur, d_btk, d_s2b, tot_pairs, c_.top_k);
+            } else {
+                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+            }
+            if (mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                const int mt = (B >= 64) ? 2 : 1;
+                const dim3 g13((2 * c_.inter + 127) / 128, c_.n_experts, mt);
+                const dim3 g2((D + 127) / 128, c_.n_experts, mt);
+                k_moe_grouped_w13_situ_wmma<<<g13, 256, 0, stream_>>>(
+                    d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                k_moe_grouped_w2_wmma<<<g2, 256, 0, stream_>>>(d_exps, d_off, d_act, d_by, D, c_.inter);
+            } else {
+                hip::ink906::grouped_w13(d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter,
+                                        c_.situ_beta, c_.situ_lb, c_.n_experts, B, c_.top_k, stream_);
+                hip::ink906::grouped_w2(d_exps, d_off, d_act, d_by, D, c_.inter, c_.n_experts, B, c_.top_k, stream_);
+            }
+            k_moe_reduce_buckets_masked<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                d_exps, tk_i, d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
+        }
+        return finish_peer_moe_add(B, moeout, err);
+    }
+
     bool finish_peer_moe_add(int B, float* moeout_g0, std::string& err) {
         const int D = c_.hidden;
         if (ep2_p2p_) {
             if (!hip_ok(hipStreamWaitEvent(stream_, ev_g1_done_, 0), "ep2 wait g1", err)) return false;
         } else {
-            if (!hip_ok(hipEventSynchronize(ev_g1_done_), "ep2 sync g1", err)) return false;
+            if (ep2_async()) {  // Build E: card 0's stream waits for card 1 on the GPU
+                if (!hip_ok(hipStreamWaitEvent(stream_, ev_g1_done_, 0), "ep2 wait g1 (async)", err)) return false;
+            } else if (!hip_ok(hipEventSynchronize(ev_g1_done_), "ep2 sync g1", err)) {
+                return false;
+            }
             if (!hip_ok(hipMemcpyAsync(sc_peer_moe_out_.dev_ptr, h_ep_y1_, static_cast<size_t>(B) * D * sizeof(float),
                                        hipMemcpyHostToDevice, stream_), "ep2 h2d y", err)) {
                 return false;
@@ -2943,6 +3353,7 @@ private:
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
+            !re(sc_flashdec_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * hip::ink906::attn::kMaxSplits * 130 * 4) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
@@ -3091,6 +3502,8 @@ private:
             }
         }
         if (!ensure_batch_scratch(B, err)) return false;
+        // F3.2: the packed EP2 payload must exist before the router writes into it.
+        if (ep2_active_ && pack_ep2() && !ep2_p2p_ && !ensure_peer_scratch(B, err)) return false;
 
         // Detect whether all B tokens belong to distinct slots (fast parallel ShortConv) or grouped sequential per slot
         bool all_distinct_slots = true;
@@ -3200,11 +3613,11 @@ private:
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
             if (nq == 3) {
-                k1_attn_res_mix_multi<3><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix_multi<3> : k1_attn_res_mix_multi<3>)<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
             } else if (nq == 4) {
-                k1_attn_res_mix_multi<4><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix_multi<4> : k1_attn_res_mix_multi<4>)<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
             } else {
-                k1_attn_res_mix<<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
+                (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix : k1_attn_res_mix)<<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
             }
         };
 
@@ -3214,9 +3627,9 @@ private:
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
             if ((D & 3) == 0 && D <= 4096) {
-                k1_attn_res_mix_norm_fused<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix_norm_fused : k1_attn_res_mix_norm_fused)<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
             } else {
-                k1_attn_res_mix<<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
+                (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix : k1_attn_res_mix)<<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
                 k_rms_norm_rows<<<B, 256, 0, stream_>>>(out_p, nw_p, out_p, B, D, c_.rms_eps);
             }
         };
@@ -3335,6 +3748,14 @@ private:
         float* rlog  = reinterpret_cast<float*>(sc_r_logits_.dev_ptr);
         int32_t* tk_i = reinterpret_cast<int32_t*>(sc_topk_ids_.dev_ptr);
         float*   tk_w = reinterpret_cast<float*>(sc_topk_w_.dev_ptr);
+        if (ep2_active_ && pack_ep2() && !ep2_p2p_) {
+            char* pk = reinterpret_cast<char*>(sc_ep_packed_g0_.dev_ptr);
+            const size_t xb = static_cast<size_t>(c_.hidden) * B * sizeof(half_t);
+            const size_t ib = static_cast<size_t>(c_.top_k) * B * sizeof(int32_t);
+            mlpf16 = reinterpret_cast<half_t*>(pk);
+            tk_i = reinterpret_cast<int32_t*>(pk + xb);
+            tk_w = reinterpret_cast<float*>(pk + xb + ib);
+        }
         float* moeout = reinterpret_cast<float*>(sc_moe_out_.dev_ptr);
         float* msc   = reinterpret_cast<float*>(sc_m_sconv_.dev_ptr);
 
@@ -3559,11 +3980,19 @@ private:
                     const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
                     if (B == 1 && D <= 4096 && (D & 7) == 0) {
                         const int ns = sink_is_f32 ? c_.n_head : 0;
-                        k_bf16_gemv1_qkvrg<<<(tot_n + ns + 7) / 8, 256, 0, stream_>>>(
-                            w_cat, q_in, q, r_raw, gatea, k_raw, v_raw,
+                        if (!trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D: Q8_0 rows
+                            hip::ink906::q8::k906_q8_gemv1_qkvrg<<<hip::ink906::q8::grid_rows(tot_n + ns), 256, 0, stream_>>>(
+                                trunk_qkvrg_q8_[ip].dev_ptr, q_in, q, r_raw, gatea, k_raw, v_raw,
                             sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                             sink_is_f32 ? sinks : nullptr,
                             q_dim, r_dim, kv_dim, tot_n, ns, D);
+                        } else {
+                            k_bf16_gemv1_qkvrg<<<(tot_n + ns + 7) / 8, 256, 0, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, k_raw, v_raw,
+                            sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
+                            sink_is_f32 ? sinks : nullptr,
+                            q_dim, r_dim, kv_dim, tot_n, ns, D);
+                        }
                         sink_done = sink_is_f32;
                     } else {
                         launch_bf16_opt(w_cat, q_in, nullptr, cat_out, B, tot_n, D);
@@ -3574,19 +4003,37 @@ private:
                     const int qrg_n = 2 * q_dim + r_dim;
                     if (B == 1 && D <= 4096 && (D & 7) == 0) {
                         const int ns = sink_is_f32 ? c_.n_head : 0;
-                        k_bf16_gemv1_qkvrg<<<(qrg_n + ns + 7) / 8, 256, 0, stream_>>>(
-                            w_cat, q_in, q, r_raw, gatea, nullptr, nullptr,
+                        if (!trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D: Q8_0 rows
+                            hip::ink906::q8::k906_q8_gemv1_qkvrg<<<hip::ink906::q8::grid_rows(qrg_n + ns), 256, 0, stream_>>>(
+                                trunk_qkvrg_q8_[ip].dev_ptr, q_in, q, r_raw, gatea, nullptr, nullptr,
                             sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                             sink_is_f32 ? sinks : nullptr,
                             q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                        } else {
+                            k_bf16_gemv1_qkvrg<<<(qrg_n + ns + 7) / 8, 256, 0, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, nullptr, nullptr,
+                            sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
+                            sink_is_f32 ? sinks : nullptr,
+                            q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                        }
                         sink_done = sink_is_f32;
                     } else {
                         launch_bf16_opt(w_cat, q_in, nullptr, cat_out, B, qrg_n, D);
                         k_split_qkvrg<<<dim3(((qrg_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
                             cat_out, q, r_raw, gatea, nullptr, nullptr, B, q_dim, r_dim, kv_dim, qrg_n);
                     }
-                    launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n) * D, k_in, nullptr, k_raw, B, kv_dim, D);
-                    launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n + kv_dim) * D, v_in, nullptr, v_raw, B, kv_dim, D);
+                    if (B == 1 && !trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D
+                        hip::ink906::q8::k906_q8_gemv1<<<hip::ink906::q8::grid_rows(kv_dim), 256, 0, stream_>>>(
+                            trunk_qkvrg_q8_[ip].dev_ptr + static_cast<size_t>(qrg_n) * (static_cast<size_t>(D) / 32u) * 34u, k_in, nullptr, k_raw, kv_dim, D);
+                    } else {
+                        launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n) * D, k_in, nullptr, k_raw, B, kv_dim, D);
+                    }
+                    if (B == 1 && !trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D
+                        hip::ink906::q8::k906_q8_gemv1<<<hip::ink906::q8::grid_rows(kv_dim), 256, 0, stream_>>>(
+                            trunk_qkvrg_q8_[ip].dev_ptr + static_cast<size_t>(qrg_n + kv_dim) * (static_cast<size_t>(D) / 32u) * 34u, v_in, nullptr, v_raw, kv_dim, D);
+                    } else {
+                        launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n + kv_dim) * D, v_in, nullptr, v_raw, B, kv_dim, D);
+                    }
                 }
             } else {
                 launch_trunk_linear(p + ".attn.wq_du.weight", q_in, q,     B, q_dim, D);
@@ -3689,6 +4136,101 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                         aout, B, c_.n_head, c_.n_kv, swa_w, c_.rel_extent);
                 }
+            } else if (is_contiguous_single_slot && mem_info_.gen == AmdGen::Unknown &&
+                       hip::ink906::fa::usable(c_.n_head, c_.n_kv, c_.head_dim, B)) {
+                // Strata-GFX906: tiled flash-attention for prompt chunks (ink_hip_gfx906_fa.hip.h); 28 % of card 0's
+                // prefill time was the per-query k3_flash_swa_gqa below
+                const int32_t* ptd = reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr);
+                const float* ksc = is_fp8 ? reinterpret_cast<const float*>(kvp.k_scales.dev_ptr) : nullptr;
+                const float* vsc = is_fp8 ? reinterpret_cast<const float*>(kvp.v_scales.dev_ptr) : nullptr;
+                static int fa_checks = [] { const char* e = std::getenv("STRATA_INK906_CHECK"); return (e && e[0] == '1') ? 3 : 0; }();
+                float* ref = nullptr;
+                const size_t n_out = static_cast<size_t>(B) * c_.n_head * 128;
+                static int fa_seen = 0;
+                static const int fa_skip = [] { const char* e = std::getenv("STRATA_INK906_FA_CHECK_SKIP"); return e ? std::atoi(e) : 0; }();
+                if (fa_checks > 0 && fa_seen++ >= fa_skip && hipMalloc(&ref, n_out * sizeof(float)) == hipSuccess) {
+                    if (is_fp8)
+                        k3_flash_swa_gqa<true><<<dim3((c_.n_head + 3) / 4, B), 128, 0, stream_>>>(
+                            q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev, ptd,
+                            kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksc, vsc,
+                            ref, B, c_.n_head, c_.n_kv, swa_w, c_.rel_extent);
+                    else
+                        k3_flash_swa_gqa<false><<<dim3((c_.n_head + 3) / 4, B), 128, 0, stream_>>>(
+                            q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev, ptd,
+                            kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            ref, B, c_.n_head, c_.n_kv, swa_w, c_.rel_extent);
+                }
+                if (is_fp8)
+                    hip::ink906::fa::launch<true>(q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0], ptd,
+                        kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, ksc, vsc, aout, B, c_.n_head,
+                        c_.n_kv, swa_w, c_.rel_extent, stream_);
+                else
+                    hip::ink906::fa::launch<false>(q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0], ptd,
+                        kvp.max_pages_per_slot, kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr, aout, B,
+                        c_.n_head, c_.n_kv, swa_w, c_.rel_extent, stream_);
+                if (ref) {
+                    --fa_checks;
+                    float* cmp = nullptr;
+                    if (hipMalloc(&cmp, 4 * sizeof(float)) == hipSuccess) {
+                        hip::ink906gemm::k906_gemm_cmp<<<1, 256, 0, stream_>>>(aout, ref, n_out, cmp);
+                        float h[4] = {0.f, 0.f, 0.f, 0.f};
+                        (void)hipMemcpyAsync(h, cmp, sizeof(h), hipMemcpyDeviceToHost, stream_);
+                        (void)hipStreamSynchronize(stream_);
+                        std::fprintf(stderr, "[ink906-check] fa_prefill B=%d pos0=%d swa=%d fp8=%d max_rel=%.3g rms_rel=%.3g\n",
+                                     B, batch.pos[0], swa_w, static_cast<int>(is_fp8), h[0] / (h[1] > 0 ? h[1] : 1.0f),
+                                     std::sqrt(h[2] / (h[3] > 0 ? h[3] : 1.0f)));
+                        (void)hipFree(cmp);
+                    }
+                    (void)hipFree(ref);
+                }
+            } else if (B <= 4 && swa_w <= 0 && hip::ink906::attn::on() && hip::ink906::trunk_on() &&
+                       sc_flashdec_part_.dev_ptr != nullptr && c_.n_head % c_.n_kv == 0 &&
+                       c_.n_head / c_.n_kv <= hip::ink906::attn::kMaxG &&
+                       (*std::max_element(batch.pos.begin(), batch.pos.begin() + B)) + 1 > 2048) {
+                // Strata-GFX906 Build C: flash-decoding for long global-layer contexts (GQA-shared K/V, context-sized splits)
+                const int max_p = *std::max_element(batch.pos.begin(), batch.pos.begin() + B);
+                const int nsp = hip::ink906::attn::splits_for(max_p + 1);
+                float* fd_part = reinterpret_cast<float*>(sc_flashdec_part_.dev_ptr);
+                if (is_fp8) {
+                    hip::ink906::attn::k906_flashdec_part<true><<<dim3(c_.n_kv, B, nsp), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                        fd_part, B, c_.n_head, c_.n_kv, swa_w, c_.rel_extent, nsp);
+                } else {
+                    hip::ink906::attn::k906_flashdec_part<false><<<dim3(c_.n_kv, B, nsp), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        fd_part, B, c_.n_head, c_.n_kv, swa_w, c_.rel_extent, nsp);
+                }
+                hip::ink906::attn::k906_flashdec_reduce<<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                    fd_part, gatea, aout, B, c_.n_head, nsp);
+                static hip::ink906::CheckState fd_ck;
+                if (hip::ink906::check_on() && fd_ck.calls < 3) {  // shadow check vs the stock 4-split kernel pair
+                    const size_t n = static_cast<size_t>(B) * c_.n_head * 128;
+                    fd_ck.ensure(n * sizeof(float));
+                    float* ref = reinterpret_cast<float*>(fd_ck.buf);
+                    float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                    if (is_fp8) {
+                        k3_flash_splitkv_part<true, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, c_.rel_extent);
+                    } else {
+                        k3_flash_splitkv_part<false, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
+                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            sp_part, B, c_.n_head, c_.n_kv, swa_w, c_.rel_extent);
+                    }
+                    k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, ref, B, c_.n_head);
+                    hip::ink906::k906_cmp<float><<<1, 256, 0, stream_>>>(aout, ref, n, 4, 0, max_p + 1, 0);
+                    ++fd_ck.calls;
+                }
             } else if (B <= 4) {
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
@@ -3749,12 +4291,21 @@ private:
                     blk_ptrs.push_back(bsave);
                     ++n_blocks;
                 }
-                k_bf16_gemv1_wo_sconv<<<(D + 7) / 8, 256, 0, stream_>>>(
-                    bf16_ptr(wo_key), aout,
+                if (!trunk_wo_q8_.empty() && trunk_wo_q8_[ip].dev_ptr) {  // Build D: Q8_0 wo_ud
+                    hip::ink906::q8::k906_q8_gemv1_wo_sconv<<<hip::ink906::q8::grid_rows(D), 256, 0, stream_>>>(
+                        trunk_wo_q8_[ip].dev_ptr, aout,
                     reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
                     reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
                     reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
                     cur, bsave, D, q_dim);
+                } else {
+                    k_bf16_gemv1_wo_sconv<<<(D + 7) / 8, 256, 0, stream_>>>(
+                        bf16_ptr(wo_key), aout,
+                    reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                    reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
+                    cur, bsave, D, q_dim);
+                }
             } else {
                 launch_trunk_linear(wo_key, aout, oproj, B, D, q_dim);
                 if (ip % c_.block_size == 0) {
@@ -3799,7 +4350,7 @@ private:
                 k4_moe_router_topk_f16<<<B, 128, 0, stream_>>>(
                     rlog, f32_ptr(p + ".mlp.gate.bias"), mlpin, mlpf16, tk_i, tk_w, B, D, c_.top_k, c_.route_scale);
             } else {
-                k4_moe_router_topk<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale);
+                (hip::ink906::trunk_on() ? hip::ink906::trunk::k906_router_topk : k4_moe_router_topk)<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale);
             }
 
             // MoE Expert Execution:
@@ -3819,13 +4370,11 @@ private:
                 if (layer_all_ep2_[ip]) {
                     const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                     if (B <= 4) {
-                        k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        hip::ink906::direct_w13(d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb, stream_);
                         float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
-                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                            y_part, B, c_.top_k, D, c_.inter);
+                        hip::ink906::direct_w2(d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter, stream_);
                         k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                             y_part, tk_w, moeout, B, c_.top_k, D);
                     } else {
@@ -3861,10 +4410,10 @@ private:
                                     d_exps, d_off, d_act, d_by, D, c_.inter);
                             }
                         } else {
-                            k_moe_grouped_w13_situ<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
-                                d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                            k_moe_grouped_w2<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
-                                d_exps, d_off, d_act, d_by, D, c_.inter);
+                            hip::ink906::grouped_w13(d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter,
+                                                    c_.situ_beta, c_.situ_lb, c_.n_experts, B, c_.top_k, stream_);
+                            hip::ink906::grouped_w2(d_exps, d_off, d_act, d_by, D, c_.inter, c_.n_experts, B,
+                                                   c_.top_k, stream_);
                         }
                         k_moe_reduce_buckets_masked<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                             d_exps, tk_i, d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
@@ -3880,14 +4429,12 @@ private:
                 }
                 const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                 pmark(6);
-                k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                    d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                    B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                hip::ink906::direct_w13(d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                    B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb, stream_);
                 pmark(7);
                 float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
-                k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                    d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                    y_part, B, c_.top_k, D, c_.inter);
+                hip::ink906::direct_w2(d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                    y_part, B, c_.top_k, D, c_.inter, stream_);
                 if (all_distinct_slots && rec_slot < 0) {
                     const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                     k_moe_reduce_sconv_add<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
@@ -4058,10 +4605,10 @@ private:
                     }
                 } else {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
-                    k_moe_grouped_w13_situ<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
-                        d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                    k_moe_grouped_w2<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
-                        d_exps, d_off, d_act, d_by, D, c_.inter);
+                    hip::ink906::grouped_w13(d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter,
+                                            c_.situ_beta, c_.situ_lb, c_.n_experts, B, c_.top_k, stream_);
+                    hip::ink906::grouped_w2(d_exps, d_off, d_act, d_by, D, c_.inter, c_.n_experts, B,
+                                           c_.top_k, stream_);
                 }
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
@@ -4203,9 +4750,8 @@ private:
                         d_exps = hybrid_.d_step_exps();
                     }
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
-                    k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    hip::ink906::direct_w13(d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb, stream_);
                     k_moe_direct_w2_reduce<<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
                         d_exps, tk_i, tk_w, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
                         moeout, B, c_.top_k, D, c_.inter);
@@ -4473,10 +5019,14 @@ private:
             }
             const int V = c_.vocab_unpadded;
             const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
-            k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
-                unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
-                reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
+            if (unemb_q8_.dev_ptr) {  // Build D: Q8_0 output head
+                hip::ink906::q8::k906_q8_unembed_softcap<<<dim3((V + hip::ink906::q8::kRowsPerWG - 1) / hip::ink906::q8::kRowsPerWG, B), 256, 0, stream_>>>(
+                    unemb_q8_.dev_ptr, h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr), reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D, c_.logit_softcap);
+            } else {
+                k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                    h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr), reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
+            }
 
             hipGraph_t g = nullptr;
             if (!hip_ok(hipStreamEndCapture(stream_, &g), "hipStreamEndCapture", err)) return false;
@@ -4543,10 +5093,14 @@ private:
                 (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4, hipMemcpyHostToDevice, stream_);
                 const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
                 if (prof_on) (void)hipEventRecord(pev[9], stream_);
-                k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
-                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                    h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
-                    reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D, c_.logit_softcap);
+                if (unemb_q8_.dev_ptr) {  // Build D: Q8_0 output head
+                    hip::ink906::q8::k906_q8_unembed_softcap<<<dim3((V + hip::ink906::q8::kRowsPerWG - 1) / hip::ink906::q8::kRowsPerWG, n_want), 256, 0, stream_>>>(
+                        unemb_q8_.dev_ptr, h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr), reinterpret_cast<float*>(sc_logits_.dev_ptr), V, D, c_.logit_softcap);
+                } else {
+                    k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                        h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr), reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D, c_.logit_softcap);
+                }
                 if (prof_on) (void)hipEventRecord(pev[10], stream_);
                 if (!hip_ok(hipMemcpyAsync(logits_out, sc_logits_.dev_ptr, lbytes, hipMemcpyDeviceToHost, stream_),
                             "logits D2H", err)) return false;
@@ -4691,8 +5245,11 @@ private:
         if (B < 1 || B > 12) return false;
         const int tprof_lvl = (std::getenv("STRATA_HIP_TREE_PROF") ? std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) : 0);
         const bool tprof_detail = (tprof_lvl >= 2);
+        // Strata-GFX906: with the experts split across both cards (EP2) the verify runs eagerly. Its expert step hands off
+        // to card 1 through host waits, host copies and cross-device events, which a stream capture cannot hold.
+        const bool tree_eager = tprof_detail || ep2_active_;
         hipGraphExec_t& g_exec = graph_tree_verify_exec_[B];
-        if (!tprof_detail) {
+        if (!tree_eager) {
             if (g_exec != nullptr && tgraph_slot_[B] == slot &&
                 tgraph_kv_gen_[B] == kv_gen_sum && tgraph_scratch_B_[B] == scratch_B_) {
                 return hip_ok(hipGraphLaunch(g_exec, stream_), "tree graph launch", err);
@@ -4738,9 +5295,9 @@ private:
             BlockPtrs12 bp{};
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
-            if (nq == 3) k1_attn_res_mix_multi<3><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
-            else if (nq == 4) k1_attn_res_mix_multi<4><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
-            else k1_attn_res_mix<<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
+            if (nq == 3) (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix_multi<3> : k1_attn_res_mix_multi<3>)<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+            else if (nq == 4) (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix_multi<4> : k1_attn_res_mix_multi<4>)<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+            else (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix : k1_attn_res_mix)<<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
         };
         auto run_attnres_norm = [&](const std::vector<const float*>& ptrs, const float* cur_p, const float* q_p,
                                     const float* nw_p, float* out_p) {
@@ -4748,9 +5305,9 @@ private:
             const int nb = static_cast<int>(ptrs.size());
             for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = ptrs[i];
             if ((D & 3) == 0 && D <= 4096) {
-                k1_attn_res_mix_norm_fused<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
+                (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix_norm_fused : k1_attn_res_mix_norm_fused)<<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, nw_p, out_p, B, D, c_.rms_eps);
             } else {
-                k1_attn_res_mix<<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
+                (hip::ink906::attnres_on() ? hip::ink906::trunk::k906_attn_res_mix : k1_attn_res_mix)<<<dim3(1, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, 1, D);
                 k_rms_norm_rows<<<B, 256, 0, stream_>>>(out_p, nw_p, out_p, B, D, c_.rms_eps);
             }
         };
@@ -4786,6 +5343,7 @@ private:
         float* msc   = reinterpret_cast<float*>(sc_m_sconv_.dev_ptr);
 
         int visit = 0;
+        bool tree_ep2_ok = true;   // Strata-GFX906: a failed two-card expert step (tree_ep2_moe) fails the verify
         auto run_tree_visit = [&](int ip, bool has_msgs) {
             pm(0);
             maybe_tap(visit, cur);
@@ -4928,11 +5486,19 @@ private:
                     const int tot_n = 2 * q_dim + r_dim + 2 * kv_dim;
                     if (B == 1 && D <= 4096 && (D & 7) == 0) {
                         const int ns = sink_is_f32 ? c_.n_head : 0;
-                        k_bf16_gemv1_qkvrg<<<(tot_n + ns + 7) / 8, 256, 0, stream_>>>(
-                            w_cat, q_in, q, r_raw, gatea, k_raw, v_raw,
+                        if (!trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D: Q8_0 rows
+                            hip::ink906::q8::k906_q8_gemv1_qkvrg<<<hip::ink906::q8::grid_rows(tot_n + ns), 256, 0, stream_>>>(
+                                trunk_qkvrg_q8_[ip].dev_ptr, q_in, q, r_raw, gatea, k_raw, v_raw,
                             sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                             sink_is_f32 ? sinks : nullptr,
                             q_dim, r_dim, kv_dim, tot_n, ns, D);
+                        } else {
+                            k_bf16_gemv1_qkvrg<<<(tot_n + ns + 7) / 8, 256, 0, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, k_raw, v_raw,
+                            sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
+                            sink_is_f32 ? sinks : nullptr,
+                            q_dim, r_dim, kv_dim, tot_n, ns, D);
+                        }
                         sink_done = sink_is_f32;
                     } else {
                         launch_bf16_opt(w_cat, q_in, nullptr, cat_out, B, tot_n, D);
@@ -4943,19 +5509,37 @@ private:
                     const int qrg_n = 2 * q_dim + r_dim;
                     if (B == 1 && D <= 4096 && (D & 7) == 0) {
                         const int ns = sink_is_f32 ? c_.n_head : 0;
-                        k_bf16_gemv1_qkvrg<<<(qrg_n + ns + 7) / 8, 256, 0, stream_>>>(
-                            w_cat, q_in, q, r_raw, gatea, nullptr, nullptr,
+                        if (!trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D: Q8_0 rows
+                            hip::ink906::q8::k906_q8_gemv1_qkvrg<<<hip::ink906::q8::grid_rows(qrg_n + ns), 256, 0, stream_>>>(
+                                trunk_qkvrg_q8_[ip].dev_ptr, q_in, q, r_raw, gatea, nullptr, nullptr,
                             sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
                             sink_is_f32 ? sinks : nullptr,
                             q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                        } else {
+                            k_bf16_gemv1_qkvrg<<<(qrg_n + ns + 7) / 8, 256, 0, stream_>>>(
+                                w_cat, q_in, q, r_raw, gatea, nullptr, nullptr,
+                            sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr,
+                            sink_is_f32 ? sinks : nullptr,
+                            q_dim, r_dim, kv_dim, qrg_n, ns, D);
+                        }
                         sink_done = sink_is_f32;
                     } else {
                         launch_bf16_opt(w_cat, q_in, nullptr, cat_out, B, qrg_n, D);
                         k_split_qkvrg<<<dim3(((qrg_n >> 2) + 255) / 256, B), 256, 0, stream_>>>(
                             cat_out, q, r_raw, gatea, nullptr, nullptr, B, q_dim, r_dim, kv_dim, qrg_n);
                     }
-                    launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n) * D, k_in, nullptr, k_raw, B, kv_dim, D);
-                    launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n + kv_dim) * D, v_in, nullptr, v_raw, B, kv_dim, D);
+                    if (B == 1 && !trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D
+                        hip::ink906::q8::k906_q8_gemv1<<<hip::ink906::q8::grid_rows(kv_dim), 256, 0, stream_>>>(
+                            trunk_qkvrg_q8_[ip].dev_ptr + static_cast<size_t>(qrg_n) * (static_cast<size_t>(D) / 32u) * 34u, k_in, nullptr, k_raw, kv_dim, D);
+                    } else {
+                        launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n) * D, k_in, nullptr, k_raw, B, kv_dim, D);
+                    }
+                    if (B == 1 && !trunk_qkvrg_q8_.empty() && trunk_qkvrg_q8_[ip].dev_ptr) {  // Build D
+                        hip::ink906::q8::k906_q8_gemv1<<<hip::ink906::q8::grid_rows(kv_dim), 256, 0, stream_>>>(
+                            trunk_qkvrg_q8_[ip].dev_ptr + static_cast<size_t>(qrg_n + kv_dim) * (static_cast<size_t>(D) / 32u) * 34u, v_in, nullptr, v_raw, kv_dim, D);
+                    } else {
+                        launch_bf16_opt(w_cat + static_cast<size_t>(qrg_n + kv_dim) * D, v_in, nullptr, v_raw, B, kv_dim, D);
+                    }
                 }
             } else {
                 launch_trunk_linear(p + ".attn.wq_du.weight", q_in, q, B, q_dim, D);
@@ -5067,21 +5651,24 @@ private:
                 k4_moe_router_topk_f16<<<B, 128, 0, stream_>>>(
                     rlog, f32_ptr(p + ".mlp.gate.bias"), mlpin, mlpf16, tk_i, tk_w, B, D, c_.top_k, c_.route_scale);
             } else {
-                k4_moe_router_topk<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale);
+                (hip::ink906::trunk_on() ? hip::ink906::trunk::k906_router_topk : k4_moe_router_topk)<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale);
             }
 
             const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
-            if (use_direct_moe) {
+            if (ep2_active_ && layer_all_ep2_[ip]) {
+                pm(6);
+                if (tree_ep2_ok && !tree_ep2_moe(ip, B, mlpin, mlpf16, tk_i, tk_w, moeout, fused_router_f16, d_exps, err))
+                    tree_ep2_ok = false;
+                pm(7);
+            } else if (use_direct_moe) {
                 if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 pm(6);
-                k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                    d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                    B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                hip::ink906::direct_w13(d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                    B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb, stream_);
                 pm(7);
                 float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
-                k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                    d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                    y_part, B, c_.top_k, D, c_.inter);
+                hip::ink906::direct_w2(d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                    y_part, B, c_.top_k, D, c_.inter, stream_);
                 k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     y_part, tk_w, moeout, B, c_.top_k, D);
             } else {
@@ -5104,11 +5691,11 @@ private:
                         d_exps, d_off, d_act, d_by, D, c_.inter);
                 } else {
                     pm(6);
-                    k_moe_grouped_w13_situ<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
-                        d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    hip::ink906::grouped_w13(d_exps, d_off, d_btk, mlpf16, d_act, D, c_.inter,
+                                            c_.situ_beta, c_.situ_lb, c_.n_experts, B, c_.top_k, stream_);
                     pm(7);
-                    k_moe_grouped_w2<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
-                        d_exps, d_off, d_act, d_by, D, c_.inter);
+                    hip::ink906::grouped_w2(d_exps, d_off, d_act, d_by, D, c_.inter, c_.n_experts, B,
+                                           c_.top_k, stream_);
                 }
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
@@ -5154,6 +5741,7 @@ private:
             }
         }
         for (int ip = c_.core_end; ip < c_.n_phys; ++ip) run_tree_visit(ip, false);
+        if (!tree_ep2_ok) return false;
 
         // Final output norm + tap + Zero-Logits-D2H Batched Unembed Argmax!
         float* h_norm = reinterpret_cast<float*>(sc_h_norm_.dev_ptr);
@@ -5216,6 +5804,7 @@ private:
             for (int i = 0; i < 11; ++i) (void)hipEventDestroy(pev[i]);
             return true;
         }
+        if (tree_eager) return true;
 
         hipGraph_t g = nullptr;
         if (!hip_ok(hipStreamEndCapture(stream_, &g), "tree capture end", err)) return false;
@@ -5296,6 +5885,7 @@ private:
             peer_d_layer_exps_.clear();
             free_gpu_buffer(peer_expert_gpu_arena_);
             free_gpu_buffer(peer_sc_mlp_f16_); free_gpu_buffer(peer_sc_topk_ids_); free_gpu_buffer(peer_sc_topk_w_);
+            free_gpu_buffer(peer_sc_ep_packed_);
             free_gpu_buffer(peer_sc_moe_act_); free_gpu_buffer(peer_sc_moe_out_);
             free_gpu_buffer(peer_sc_exp_off_); free_gpu_buffer(peer_sc_exp_cur_);
             free_gpu_buffer(peer_sc_bucket_tok_); free_gpu_buffer(peer_sc_slotk_bidx_); free_gpu_buffer(peer_sc_bucket_y_);
@@ -5304,10 +5894,13 @@ private:
         }
         if (ev_g0_to_g1_) { (void)hipEventDestroy(ev_g0_to_g1_); ev_g0_to_g1_ = nullptr; }
         free_gpu_buffer(sc_peer_moe_out_);
+        free_gpu_buffer(sc_ep_packed_g0_);
+        release_prompt_ckpts();   // Strata-GFX906: prompt checkpoints (device ShortConv rows + pinned SWA rings)
         if (h_ep_x_f16_) { (void)hipHostFree(h_ep_x_f16_); h_ep_x_f16_ = nullptr; }
         if (h_ep_ids_)   { (void)hipHostFree(h_ep_ids_);   h_ep_ids_ = nullptr; }
         if (h_ep_ws_)    { (void)hipHostFree(h_ep_ws_);    h_ep_ws_ = nullptr; }
         if (h_ep_y1_)    { (void)hipHostFree(h_ep_y1_);    h_ep_y1_ = nullptr; }
+        if (h_ep_packed_) { (void)hipHostFree(h_ep_packed_); h_ep_packed_ = nullptr; }
         peer_expert_gpu_offset_.clear();
         layer_all_ep2_.clear();
         ep2_active_ = false;
@@ -5326,6 +5919,11 @@ private:
         free_gpu_buffer(d_sconv_attn_all_); free_gpu_buffer(d_sconv_mlp_all_);
         for (auto& b : trunk_qkvrg_) free_gpu_buffer(b);
         trunk_qkvrg_.clear();
+        for (auto& b : trunk_qkvrg_q8_) free_gpu_buffer(b);
+        for (auto& b : trunk_wo_q8_) free_gpu_buffer(b);
+        trunk_qkvrg_q8_.clear();
+        trunk_wo_q8_.clear();
+        free_gpu_buffer(unemb_q8_);
         for (auto& kv : trunk_bf16_) free_gpu_buffer(kv.second);
         for (auto& kv : trunk_f32_) free_gpu_buffer(kv.second);
         for (auto& kv : packed_trunk_) free_gpu_buffer(kv.second.buf);
@@ -5373,7 +5971,7 @@ private:
         free_gpu_buffer(sc_q_); free_gpu_buffer(sc_k_raw_); free_gpu_buffer(sc_v_raw_); free_gpu_buffer(sc_k_conv_);
         free_gpu_buffer(sc_v_conv_); free_gpu_buffer(sc_r_raw_); free_gpu_buffer(sc_rel_bias_);
         free_gpu_buffer(sc_sinks_); free_gpu_buffer(sc_gate_a_); free_gpu_buffer(sc_k_dyn_); free_gpu_buffer(sc_v_dyn_);
-        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
+        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_flashdec_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
         free_gpu_buffer(sc_mlp_in_); free_gpu_buffer(sc_mlp_f16_); free_gpu_buffer(sc_r_logits_);
         free_gpu_buffer(sc_topk_ids_); free_gpu_buffer(sc_topk_w_); free_gpu_buffer(sc_moe_act_);
         free_gpu_buffer(sc_moe_gu_); free_gpu_buffer(sc_moe_ye_); free_gpu_buffer(sc_moe_out_); free_gpu_buffer(sc_m_sconv_);
@@ -5416,12 +6014,15 @@ private:
     int peer_scratch_B_ = 0;
     GpuBuffer sc_peer_moe_out_;
     GpuBuffer peer_sc_mlp_f16_, peer_sc_topk_ids_, peer_sc_topk_w_;
+    // Strata-GFX906 F3.2: one contiguous (x, ids, ws) payload for the EP2 host handoff.
+    GpuBuffer sc_ep_packed_g0_, peer_sc_ep_packed_;
     GpuBuffer peer_sc_moe_act_, peer_sc_moe_out_;
     GpuBuffer peer_sc_exp_off_, peer_sc_exp_cur_, peer_sc_bucket_tok_, peer_sc_slotk_bidx_, peer_sc_bucket_y_;
     half_t* h_ep_x_f16_ = nullptr;
     int32_t* h_ep_ids_ = nullptr;
     float* h_ep_ws_ = nullptr;
     float* h_ep_y1_ = nullptr;
+    void*  h_ep_packed_ = nullptr;
     HipBlasLtRunner blaslt_;
     HipHybridController hybrid_;
     int blaslt_min_m_ = 16;
@@ -5433,6 +6034,8 @@ private:
     int max_ctx_ = 32768;
 
     std::vector<GpuBuffer> trunk_qkvrg_;
+    std::vector<GpuBuffer> trunk_qkvrg_q8_, trunk_wo_q8_;  // Build D: raw GGUF Q8_0 rows (gfx906 decode)
+    GpuBuffer unemb_q8_;
     std::unordered_map<std::string, GpuBuffer> trunk_bf16_;
     std::unordered_map<std::string, GpuBuffer> trunk_f32_;
     std::unordered_map<std::string, GpuPackedTensor> packed_trunk_;
@@ -5483,6 +6086,7 @@ private:
     GpuBuffer sc_cur_, sc_res_, sc_in0_, sc_in1_, sc_in2_, sc_mx3_, sc_msgs_, sc_ctrl_tmp_, sc_ctrl_in_, sc_ctrl_gain_, sc_ctrl_forget_;
     GpuBuffer sc_q_, sc_k_raw_, sc_v_raw_, sc_k_conv_, sc_v_conv_, sc_r_raw_, sc_rel_bias_;
     GpuBuffer sc_sinks_, sc_gate_a_, sc_k_dyn_, sc_v_dyn_, sc_attn_out_, sc_splitkv_part_, sc_o_proj_, sc_a_sconv_;
+    GpuBuffer sc_flashdec_part_;  // Build C partials [B, n_head, 128 splits, 130]
     GpuBuffer sc_mlp_in_, sc_mlp_f16_, sc_r_logits_, sc_topk_ids_, sc_topk_w_;
     GpuBuffer sc_moe_act_, sc_moe_gu_, sc_moe_ye_, sc_moe_out_, sc_m_sconv_;
     GpuBuffer sc_exp_off_, sc_exp_cur_, sc_x_q8_, sc_x_d_, sc_act_q8_, sc_act_d_;

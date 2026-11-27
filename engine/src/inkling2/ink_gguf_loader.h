@@ -263,6 +263,10 @@ struct GgufAdapter {
     bool is_merged_layout = false;   // true = merged mainline (#32694): rewrite names + per-block loop_msg_query & loop_*_ctrl_*
 
     std::vector<uint8_t> sec1_arena; // Assembled canonical Section 1 trunk + DSpark bytes
+    // Raw Q8_0 trunk matrices (pointers into the mapped GGUF), recorded by copy_mat_bf16 next to the bf16 copy:
+    // Strata-GFX906 Build D decodes them directly on gfx906 (half the bytes of bf16, no bf16 rounding).
+    struct Q8Raw { const uint8_t* ptr = nullptr; int64_t rows = 0, cols = 0; size_t row_bytes = 0; };
+    std::map<std::string, Q8Raw> q8_raw;
     std::vector<strata::artifact::StrataExpertEntry> expert_dir;
 
     struct LayerExpertMeta {
@@ -452,6 +456,9 @@ struct GgufAdapter {
             const strata::TensorInfo* ti = nullptr;
             const uint8_t* ptr = tensor_ptr(*model, gguf_name, ti);
             if (!ti || !ptr) { err = "GGUF: missing tensor " + gguf_name; return false; }
+            if (ti->type == 8 && (cols % 32) == 0) {  // Q8_0: keep the raw rows for the gfx906 decode GEMVs
+                q8_raw[canon_name] = Q8Raw{ptr, rows, cols, static_cast<size_t>(cols / 32) * 34u};
+            }
             size_t off = align64(sec1_arena.size());
             size_t nb = static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(uint16_t);
             sec1_arena.resize(off + nb, 0);

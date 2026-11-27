@@ -168,6 +168,10 @@ bool launch_splits_k(int ggml_type, int64_t w_rows, int64_t max_rows, int n_expe
 /// STRATA_MMQ_DIRECT, read once: 0 (default) today's gather; 1 the guard layout and resident experts read in
 /// place; 2 the guard layout with today's gather (the bitwise A/B reference).  0 whenever !tab_built().
 int direct_mode();
+/// 2026-11-11 (gfx906): this request's `gcn=` key - bit 0 gcn_skinny, bit 1 gcn_tile for the prompt experts' products;
+/// -1 (every request without the key): the start-up switches STRATA_GCN_SKINNY / STRATA_GCN_TILE decide.  A no-op where
+/// those kernels are not built.
+void set_gcn_request(int bits);
 /// kSlotGuard when direct_mode() != 0, else 0 (no CUDA call).
 size_t direct_slot_guard();
 /// The guards a group's direct experts' down over-reads land in (each `guard_bytes` long).

@@ -165,8 +165,13 @@ LoadStats load_experts(const std::string& path, uint8_t* dst, uint64_t blob_byte
 struct PadMap {
     std::vector<uint64_t> dst_off, blob, stride;   ///< per layer
     uint64_t total = 0;                            ///< arena bytes of the padded layout (without the spare blob)
+    /// STRATA_ARENA_TRIM (2026-11-09): each layer's experts in another order - `pos[L * n_expert + e]` is expert e's place in
+    /// layer L (the kept ones first, the trimmed ones at the layer's end); empty = the identity
+    std::vector<int32_t> pos;
+    int64_t n_expert = 0;
     uint64_t blob_off(int64_t layer, int64_t expert) const {
-        return dst_off[(size_t) layer] + (uint64_t) expert * stride[(size_t) layer];
+        const int64_t p = pos.empty() ? expert : (int64_t) pos[(size_t) (layer * n_expert + expert)];
+        return dst_off[(size_t) layer] + (uint64_t) p * stride[(size_t) layer];
     }
 };
 /// Plan v0.3 P6: the same with one byte range per layer (`layer_off[L]`, `layer_bytes[L]`).

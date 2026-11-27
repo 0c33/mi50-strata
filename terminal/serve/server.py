@@ -991,6 +991,9 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        # Strata-GFX906: the length of the last prompt each slot finished (Inkling's engine checkpoints a slot at that
+        # prompt's end, prompt_len - 1, ink_serve.h #6627); 0 = unknown
+        self.slot_plen: dict[int, int] = {}
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -1384,6 +1387,18 @@ class StrataEngine:
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
                 keys += f" aux_cpus={int(ac)}"
+            # 2026-11-11 (gfx906): the prompt experts' kernels for this request - bit 0 gcn_skinny, bit 1 gcn_tile (0..3)
+            gk = tune.get("gcn")
+            if isinstance(gk, int) and not isinstance(gk, bool) and 0 <= gk <= 3:
+                keys += f" gcn={gk}"
+            # 2026-11-11: STRATA_CPU_ASYNC for this request (0/1): the verify windows' CPU experts on their own thread
+            ca = tune.get("cpuasync")
+            if isinstance(ca, bool) or (isinstance(ca, (int, float)) and ca in (0, 1)):
+                keys += f" cpuasync={int(ca)}"
+            # 2026-11-11: the Foresight swap space (STRATA_FS_SLOTS) on/off for this request (0/1)
+            fs = tune.get("fs")
+            if isinstance(fs, bool) or (isinstance(fs, (int, float)) and fs in (0, 1)):
+                keys += f" fs={int(fs)}"
         # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
         hold = sampling.get(HOLD_KEY)
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
@@ -2167,6 +2182,7 @@ class StrataEngine:
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        self.slot_plen[slot] = 0
                         self._yielded = None
                         yields += 1
                         self.ctl.release()
@@ -2314,6 +2330,7 @@ class StrataEngine:
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        self.slot_plen[slot] = len(prompt) if len(out) > gen0 else 0
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -2455,6 +2472,14 @@ class StrataEngine:
             return 0
         if len(h) < len(prompt) and prompt[:len(h)] == h:
             return len(h)
+        if getattr(self, "inkling_engine", False):
+            # Strata-GFX906: Inkling's engine keeps a checkpoint at the end of the slot's last prompt (prompt_len - 1, for
+            # prompts of 16+ tokens). The next turn of that chat starts with it (the reply's thinking is not in the
+            # re-rendered history, so the held stream above does not match); send it back to this slot.
+            pl = self.slot_plen.get(b, 0)
+            if pl >= 16 and pl - 1 < len(prompt) and pl <= len(h) and prompt[:pl - 1] == h[:pl - 1]:
+                return pl - 1
+            return 0
         if self.TURN_ID not in h:
             return 0
         lo = self._slot_agree(b, prompt, agreed)
@@ -5178,8 +5203,9 @@ class Service:
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: skip hidden <|content_thinking|> at the prompt boundary (#6612, #6620, #6627)
-            rendered = self.template.render(inkling_dialect.prepare_messages(messages), tools=tools, **inkling_dialect.template_kwargs(kwargs))
-            return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools))
+            ikw = inkling_dialect.template_kwargs(kwargs)
+            rendered = self.template.render(inkling_dialect.prepare_messages(messages), tools=tools, **ikw)
+            return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools), thinking=ikw["enable_thinking"])
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -8877,6 +8903,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         env = child_env(cfg, offline=a.offline)
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
         sampling_defaults = sampling_defaults_from_config(cfg)
+        inkling_dialect.set_default_effort(cfg.get("reasoning_effort"))   # Inkling: the config's default thinking effort
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)

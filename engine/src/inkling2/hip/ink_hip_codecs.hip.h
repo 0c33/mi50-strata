@@ -11,6 +11,7 @@
 #pragma once
 
 #include "ink_hip_common.hip.h"
+#include <cmath>
 
 namespace strata::inkling2::hip {
 
@@ -7085,6 +7086,153 @@ inline void launch_sk_paired2_linear(
     }
 }
 
+// ---- Strata-GFX906 (2026-11-24): bf16-weight GEMM for B > 8 on gfx906 (replaces k_bf16_fdot2_tiled<16, 32> there) ----
+// Why: the profile of a 2k prompt (both cards, split 0.7) put k_bf16_fdot2_tiled at 3.61 s of card 0's 7.08 s of kernel
+// time (52 %), ~1.4 TFLOPS: its 16x32 tiles load ~1,500 halves per 16k MACs. This kernel: a 64 (tokens) x 128 (outputs)
+// tile per 256-thread workgroup, BK = 32, double-buffered fp16 LDS tiles (rows of 36 halves: 8-byte aligned for b64 reads
+// and spread over the banks), each thread 4 rows x 8 columns (columns strided by 16 for conflict-free W reads), fdot2 with
+// fp32 sums. Numerics as the old kernel: X and W rounded to fp16, fp32 accumulation; only the summation order differs.
+// Needs K % 32 == 0 and 16-byte aligned X and W rows; else the old kernel runs. STRATA_INK906_GEMM=0 turns it off;
+// STRATA_INK906_CHECK=1 compares its first 3 calls with the old kernel.
+namespace ink906gemm {
+typedef _Float16 gh2 __attribute__((ext_vector_type(2)));
+constexpr int BM = 64, BN = 128, BK = 32, LDK = BK + 4, LDW = LDK / 2;   // LDW: 32-bit words per LDS row
+
+__device__ __forceinline__ uint32_t pack_h2(float a, float b) {
+    gh2 v;
+    v.x = static_cast<_Float16>(a);
+    v.y = static_cast<_Float16>(b);
+    return __builtin_bit_cast(uint32_t, v);
+}
+__device__ __forceinline__ float bf16_lo(uint32_t w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float bf16_hi(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
+
+__global__ void __launch_bounds__(256, 2) k906_gemm_bf16w(
+    const uint16_t* __restrict__ W, const float* __restrict__ X, const float* __restrict__ bias,
+    float* __restrict__ Y, int M, int N, int K) {
+    __shared__ alignas(16) uint32_t sX[2][BM * LDW];
+    __shared__ alignas(16) uint32_t sW[2][BN * LDW];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    const int tr = tid >> 4, tc = tid & 15;
+    const int xr = tid >> 2, xc = (tid & 3) * 8;      // X tile: 64 rows x 32 floats, 8 floats per thread
+    const int wr = tid >> 1, wc = (tid & 1) * 16;     // W tile: 128 rows x 32 bf16, 16 bf16 per thread
+    float4 rx0, rx1;
+    uint4 rw0, rw1;
+    auto gload = [&](int k0) {
+        const int gm = m0 + xr;
+        if (gm < M) {
+            const float4* q = reinterpret_cast<const float4*>(X + static_cast<size_t>(gm) * K + k0 + xc);
+            rx0 = q[0]; rx1 = q[1];
+        } else {
+            rx0 = make_float4(0.f, 0.f, 0.f, 0.f); rx1 = rx0;
+        }
+        const int gn = n0 + wr;
+        if (gn < N) {
+            const uint4* q = reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn) * K + k0 + wc);
+            rw0 = q[0]; rw1 = q[1];
+        } else {
+            rw0 = make_uint4(0u, 0u, 0u, 0u); rw1 = rw0;
+        }
+    };
+    auto sstore = [&](int buf) {
+        uint32_t* dx = &sX[buf][xr * LDW + (xc >> 1)];
+        dx[0] = pack_h2(rx0.x, rx0.y); dx[1] = pack_h2(rx0.z, rx0.w);
+        dx[2] = pack_h2(rx1.x, rx1.y); dx[3] = pack_h2(rx1.z, rx1.w);
+        uint32_t* dw = &sW[buf][wr * LDW + (wc >> 1)];
+        const uint32_t w[8] = {rw0.x, rw0.y, rw0.z, rw0.w, rw1.x, rw1.y, rw1.z, rw1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dw[i] = pack_h2(bf16_lo(w[i]), bf16_hi(w[i]));
+    };
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+    const int nk = K / BK;
+    gload(0);
+    sstore(0);
+    __syncthreads();
+    for (int kt = 0; kt < nk; ++kt) {
+        const int cur = kt & 1;
+        if (kt + 1 < nk) gload((kt + 1) * BK);       // the next tile's global loads fly while this tile computes
+        const uint32_t* bx = sX[cur];
+        const uint32_t* bw = sW[cur];
+#pragma unroll 1   // a full unroll hoisted every LDS read: 182 VGPRs spilled to scratch
+        for (int kw = 0; kw < BK / 2; kw += 2) {
+            uint2 a[4], b[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = *reinterpret_cast<const uint2*>(&bx[(tr * 4 + i) * LDW + kw]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) b[j] = *reinterpret_cast<const uint2*>(&bw[(tc + 16 * j) * LDW + kw]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[i][j] = __builtin_amdgcn_fdot2(__builtin_bit_cast(gh2, a[i].x), __builtin_bit_cast(gh2, b[j].x), acc[i][j], false);
+                    acc[i][j] = __builtin_amdgcn_fdot2(__builtin_bit_cast(gh2, a[i].y), __builtin_bit_cast(gh2, b[j].y), acc[i][j], false);
+                }
+        }
+        if (kt + 1 < nk) sstore(cur ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + tr * 4 + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = n0 + tc + 16 * j;
+            if (n < N) Y[static_cast<size_t>(m) * N + n] = acc[i][j] + (bias ? bias[n] : 0.0f);
+        }
+    }
+}
+
+__global__ void k906_gemm_cmp(const float* a, const float* b, size_t n, float* out) {   // out[0] max|a-b|, [1] max|b|, [2] sum (a-b)^2, [3] sum b^2
+    float md = 0.f, mb = 0.f, sd = 0.f, sb = 0.f;
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float d = a[i] - b[i];
+        md = fmaxf(md, fabsf(d)); mb = fmaxf(mb, fabsf(b[i])); sd += d * d; sb += b[i] * b[i];
+    }
+    __shared__ float r[4][256];
+    r[0][threadIdx.x] = md; r[1][threadIdx.x] = mb; r[2][threadIdx.x] = sd; r[3][threadIdx.x] = sb;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+        for (int t = 0; t < 256; ++t) { o0 = fmaxf(o0, r[0][t]); o1 = fmaxf(o1, r[1][t]); o2 += r[2][t]; o3 += r[3][t]; }
+        out[0] = o0; out[1] = o1; out[2] = o2; out[3] = o3;
+    }
+}
+
+inline bool on_this_device() {
+    static int env = -1;
+    if (env < 0) {
+        const char* a = std::getenv("STRATA_INK906");
+        const char* b = std::getenv("STRATA_INK906_GEMM");
+        env = (!(a && a[0] == '0') && !(b && b[0] == '0')) ? 1 : 0;
+    }
+    if (!env) return false;
+    static int is906[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return false;
+    if (is906[dev] < 0) {
+        hipDeviceProp_t p{};
+        is906[dev] = (hipGetDeviceProperties(&p, dev) == hipSuccess && std::strstr(p.gcnArchName, "gfx906") != nullptr) ? 1 : 0;
+    }
+    return is906[dev] == 1;
+}
+
+inline bool usable(const uint16_t* W, const float* X, int M, int K) {
+    return M > 8 && K >= BK && (K % BK) == 0 &&
+           (reinterpret_cast<uintptr_t>(W) & 15u) == 0 && (reinterpret_cast<uintptr_t>(X) & 15u) == 0 && on_this_device();
+}
+
+inline void launch(const uint16_t* W, const float* X, const float* bias, float* Y, int M, int N, int K, hipStream_t st) {
+    const dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+    k906_gemm_bf16w<<<grid, 256, 0, st>>>(W, X, bias, Y, M, N, K);
+}
+}  // namespace ink906gemm
+
 inline void launch_bf16_linear(
     const uint16_t* W, const float* X, const float* bias, float* Y,
     int M, int N, int K, strata::hip_uma::AmdGen gen, hipStream_t st) {
@@ -7114,6 +7262,30 @@ inline void launch_bf16_linear(
     }
     if (gen == strata::hip_uma::AmdGen::Rdna2 || gen == strata::hip_uma::AmdGen::Unknown) {
         const dim3 grid((N + 31) / 32, (M + 15) / 16);
+        if (gen == strata::hip_uma::AmdGen::Unknown && ink906gemm::usable(W, X, M, K)) {
+            static int checks_left = [] { const char* e = std::getenv("STRATA_INK906_CHECK"); return (e && e[0] == '1') ? 3 : 0; }();
+            if (checks_left > 0) {      // shadow check: the old kernel into a scratch buffer, then compare (debug only)
+                --checks_left;
+                float* ref = nullptr; float* cmp = nullptr;
+                const size_t n = static_cast<size_t>(M) * N;
+                if (hipMalloc(&ref, n * sizeof(float)) == hipSuccess && hipMalloc(&cmp, 4 * sizeof(float)) == hipSuccess) {
+                    k_bf16_fdot2_tiled<16, 32><<<grid, 128, 0, st>>>(W, X, bias, ref, M, N, K);
+                    ink906gemm::launch(W, X, bias, Y, M, N, K, st);
+                    ink906gemm::k906_gemm_cmp<<<1, 256, 0, st>>>(Y, ref, n, cmp);
+                    float h[4] = {0, 0, 0, 0};
+                    (void)hipMemcpyAsync(h, cmp, sizeof(h), hipMemcpyDeviceToHost, st);
+                    (void)hipStreamSynchronize(st);
+                    std::fprintf(stderr, "[ink906-check] gemm_bf16w M=%d N=%d K=%d max_rel=%.3g rms_rel=%.3g\n", M, N, K,
+                                 h[0] / (h[1] > 0 ? h[1] : 1.0f), std::sqrt(h[2] / (h[3] > 0 ? h[3] : 1.0f)));
+                    (void)hipFree(ref); (void)hipFree(cmp);
+                    return;
+                }
+                if (ref) (void)hipFree(ref);
+                if (cmp) (void)hipFree(cmp);
+            }
+            ink906gemm::launch(W, X, bias, Y, M, N, K, st);
+            return;
+        }
         k_bf16_fdot2_tiled<16, 32><<<grid, 128, 0, st>>>(W, X, bias, Y, M, N, K);
         return;
     }

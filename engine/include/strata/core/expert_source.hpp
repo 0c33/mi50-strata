@@ -723,6 +723,24 @@ void set_tail_skip_rank(int r);
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic = strata::kernels::cpu::NativeArithmetic::Default);
 
+/// STRATA_CPU_ASYNC=1 (2026-11-11, pipelined verify windows on a layer split): the verify service marks its pool call
+/// with the layer's CPU flag; the dispatch then plans and publishes as before and hands the CPU's experts to one worker
+/// thread, which computes them and raises the flag itself.  The service thread answers the next doorbell (often the
+/// other card's) meanwhile instead of waiting ~0.4 ms per missed expert.  Same rows, same kernels, same order of
+/// each row's sum: the output does not change.  Unset (0): the dispatch runs inline exactly as before.
+struct CpuDefer {
+    volatile uint32_t* flag = nullptr;   ///< the layer's CPU flag (mapped host memory the GPU polls); null = inline
+    uint32_t want = 0;
+    bool taken = false;                  ///< the dispatch deferred: the worker raises the flag
+};
+CpuDefer& cpu_defer();
+bool cpu_async_on();
+void set_cpu_async_request(int v);   ///< per request (cpuasync=): -1 the environment's STRATA_CPU_ASYNC, 0 off, 1 on
+/// 2026-11-11: the Foresight swap space (STRATA_FS_SLOTS) for this request (fs=0/1): off = no slot is served, refilled or
+/// predicted into (the slots stay allocated), so one server compares prefetching on and off; -1 = on
+void set_fs_request(int v);
+bool fs_request_on();
+
 /// **THE HITS, LAUNCHED AFTER THE MISSES ARE STAGED AND BEFORE `post[l]`.**  Same shape as `PoolFn` and for the
 /// same reason: `session_loop` owns the ORDER and this owns the work, so the loop needs to know nothing about
 /// expert caches.  Returns immediately when there are no hits, which is every layer until the cache is warm.
@@ -1373,6 +1391,31 @@ public:
     }
     /// Pin by need, after open(): the registered ranges (0 when the prefix rule, or nothing, is in force)
     size_t pin_ranges() const { return pin_start_.size(); }
+    /// STRATA_ARENA_TRIM (2026-11-09; Linux, a GGUF-native pack): BEFORE open(), per layer the experts a GPU cache will hold in
+    /// a slot the prompt path never borrows (each stage's hottest).  open() lays them out at their layer's end (the padded
+    /// layout, after one registered spare slot) and registers only each layer's front - what streams, what the CPU pool
+    /// reads, what a lent slot is refilled from.  release_trimmed() hands their pages back to the OS once the caches are
+    /// filled and the loan is known: ~13 GiB on 2x MI50 / IQ3_S, where node 1's RAM is the limit.  A released blob that is
+    /// read anyway is read again from the GGUF (slow, correct) and said once.
+    void set_trim(std::vector<std::vector<int32_t>> per_layer) { trim_ = std::move(per_layer); }
+    bool trim_requested() const { return !trim_.empty(); }
+    const std::vector<std::vector<int32_t>>& trim_set() const { return trim_; }
+    /// whether (layer, expert) is laid out in its layer's trimmed tail (a VRAM-held expert the prompt path never streams)
+    bool trim_member(int64_t layer, int64_t expert) const;
+    /// hands back each layer's trimmed tail whose every expert passes `ok` (in a VRAM slot the prompt path never borrows);
+    /// a layer with one that does not keeps its tail.  Returns the bytes released.
+    uint64_t release_trimmed(const std::function<bool(int64_t, int64_t)>& ok);
+    /// Trim v2 (2026-11-09): whether (layer, expert)'s RAM was handed back by release_trimmed (it stays set after a re-read).
+    /// The adaptive tier keeps such an expert in its VRAM slot (STRATA_ARENA_TRIM_LOCK, on by default with the trim): an
+    /// eviction would bring it back from the GGUF.  False without the trim or with STRATA_ARENA_TRIM_LOCK=0.
+    bool trim_locked(int64_t layer, int64_t expert) const {
+        if (trim_locked_.empty() || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+        const size_t i = (size_t) (layer * n_expert_ + expert);
+        return i < trim_locked_.size() && trim_locked_[i] != 0;
+    }
+    /// Trim v2: handed-back experts read again so far, and how many of them were registered again (pinned, device alias)
+    int64_t trim_reread_count() const { return reread_n_.load(std::memory_order_relaxed); }
+    int64_t trim_repinned_count() const { return repinned_n_.load(std::memory_order_relaxed); }
 
     /// What backing was obtained and why, for the startup print.  "The engine adapts to the machine it is on" is
     /// only true if the engine says what it got.
@@ -1439,6 +1482,21 @@ private:
     std::vector<uint64_t> pin_start_, pin_end_;
     std::vector<const uint8_t*> pin_dev_;
     std::vector<uint8_t> layer_pcie_;
+    // STRATA_ARENA_TRIM: the request, each layer's kept count, the released flags per (layer, expert)
+    std::vector<std::vector<int32_t>> trim_;
+    std::vector<int32_t> trim_keep_;
+    std::vector<int32_t> trim_pad_;           // per layer: registered spare slots after the kept experts (a whole-slot copy)
+    mutable std::vector<uint8_t> released_;   // (cleared again by reread: an expert read after its release is back in RAM)
+    mutable std::mutex reread_mu_;
+    // Trim v2: the adaptive tier's lock (per (layer, expert), set by release_trimmed), and a re-read blob's device alias
+    // once its pages are registered again (nullptr: not re-read, or its registration was refused - then it is RAM only)
+    std::vector<uint8_t> trim_locked_;
+    std::unique_ptr<std::atomic<const uint8_t*>[]> repin_dev_;
+    mutable std::atomic<int64_t> reread_n_{0}, repinned_n_{0};
+    const uint8_t* repin_alias(int64_t layer, int64_t expert) const {
+        return repin_dev_ ? repin_dev_[(size_t) (layer * n_expert_ + expert)].load(std::memory_order_acquire) : nullptr;
+    }
+    const uint8_t* reread(int64_t layer, int64_t expert) const;   // a released blob, read again from the GGUF into its place
     /// index of the registered range holding [off, off + len), or -1
     int64_t pin_range_of(uint64_t off, uint64_t len) const;
     std::string gguf_;

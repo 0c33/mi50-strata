@@ -41,6 +41,8 @@ size_t overread_bytes(int, int64_t) { return 0; }
 bool whole_tiles(int, int64_t, int) { return false; }
 bool launch_splits_k(int, int64_t, int64_t, int) { return false; }
 int direct_mode() { return 0; }
+// gfx906 k14: the `gcn=` key's skinny/tile request only steered MMQ products, which this engine has none of
+void set_gcn_request(int) {}
 size_t direct_slot_guard() { return 0; }
 void prep_group(const GuardTab&, size_t, void*, void*, size_t, void*) { absent("mmq::prep_group"); }
 

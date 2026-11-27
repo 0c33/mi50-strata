@@ -14,6 +14,9 @@
 
 namespace strata::kernels {
 namespace {
+#if defined(STRATA_HIP_GFX906)
+#include "router906.cuh"   // 2026-11-11: the router GEMV, a wave per row (STRATA_ROUTER906=1)
+#endif
 
 // The FP32-activation MMVF implementation below is adapted from llama.cpp
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d, ggml/src/ggml-cuda/{mmvf.cu,common.cuh}.
@@ -412,6 +415,9 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (router906::launch(x, ldx, w, y, ldy, n_in, n_out, n_tok, (cudaStream_t) stream)) return;
+#endif
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
@@ -486,6 +492,9 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_HIP_GFX906)
+    if (router906::launch(x, n_in, w, y, n_out, n_in, n_out, 1, st)) return;
+#endif
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {
@@ -518,4 +527,10 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
     }
 }
 
+#if defined(STRATA_HIP_GFX906)
+// 2026-11-11: the router906 switch for benches (-1: STRATA_ROUTER906)
+void bf16_router906_set(int on) { router906_override() = on; }
+#else
+void bf16_router906_set(int) {}
+#endif
 }  // namespace strata::kernels

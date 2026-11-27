@@ -227,6 +227,16 @@ class _MockServerHarness:
 
 
 class TestInklingServeE2E(unittest.TestCase):
+    def setUp(self):   # upstream's hidden-thinking mode: these tests check parsing with the thinking kept hidden
+        self._hide_prev = os.environ.get("STRATA_INKLING_HIDE_REASONING")
+        os.environ["STRATA_INKLING_HIDE_REASONING"] = "1"
+
+    def tearDown(self):
+        if self._hide_prev is None:
+            os.environ.pop("STRATA_INKLING_HIDE_REASONING", None)
+        else:
+            os.environ["STRATA_INKLING_HIDE_REASONING"] = self._hide_prev
+
     def test_thinking_tools_vision_and_efforts_e2e(self):
         tool_args = {
             "path": "patch.py",
@@ -301,11 +311,12 @@ class TestInklingServeE2E(unittest.TestCase):
                 # Verify wire protocol recorded exact reasoning effort levels & image= key
                 lines = h.record_path.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len(lines), 4)
-                # Decode prompt tokens: Inkling-2-Mini has no thinking mode so all requests render Thinking effort level: 0.0
+                # Decode prompt tokens: the client's reasoning_effort is honored (Strata-GFX906, AtomicChat's card):
+                # request 1 asked "low" (0.2), request 2 "max" (0.99)
                 p1 = h.tok.decode([int(x) for x in lines[0].split()[-1].split(",")])
                 p2 = h.tok.decode([int(x) for x in lines[1].split()[-1].split(",")])
-                self.assertIn("Thinking effort level: 0.0", p1)
-                self.assertIn("Thinking effort level: 0.0", p2)
+                self.assertIn("Thinking effort level: 0.2", p1)
+                self.assertIn("Thinking effort level: 0.99", p2)
                 self.assertIn("image=", lines[2])
 
     def test_concurrent_streaming_4_8_32_64(self):

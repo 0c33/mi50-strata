@@ -150,7 +150,9 @@ if(COMMAND strata_utf8_manifest)
 endif()
 
 # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
-if(STRATA_ENABLE_CUDA)
+# gfx906 (STRATA_HIP_GFX906) sets STRATA_ENABLE_CUDA for the engine's .cu-as-HIP branch but never enables the CUDA
+# language; this lane has no gfx906 backend yet, so build the CPU engine until Phase B adds one.
+if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
   if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
   endif()
@@ -194,10 +196,12 @@ if(STRATA_ENABLE_CUDA)
   target_link_libraries(strata-inkling PRIVATE strata_inkling_ep_cuda)
   target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_EP_CUDA=1)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
   add_subdirectory(cuda)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND STRATA_ENABLE_HIP)
+# gfx906 (STRATA_HIP_GFX906) is the engine's .cu-as-HIP lane and never sets STRATA_ENABLE_HIP, but the
+# Inkling HIP plugin compiles and links for gfx906 too, so build it from that lane as well.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND (STRATA_ENABLE_HIP OR STRATA_HIP_GFX906))
   add_subdirectory(hip)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/metal/CMakeLists.txt" AND APPLE)

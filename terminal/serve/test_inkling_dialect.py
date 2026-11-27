@@ -1,6 +1,8 @@
 """Unit tests for serve/inkling_dialect.py, serve/inkling_kind.py, and frontend Inkling-2-Mini integration."""
 from __future__ import annotations
 
+import os
+
 import json
 import sys
 import unittest
@@ -14,6 +16,16 @@ from serve import frontend, inkling_dialect, inkling_kind, toolformat
 
 
 class TestInklingDialect(unittest.TestCase):
+    def setUp(self):   # upstream's hidden-thinking mode: these tests check parsing with the thinking kept hidden
+        self._hide_prev = os.environ.get("STRATA_INKLING_HIDE_REASONING")
+        os.environ["STRATA_INKLING_HIDE_REASONING"] = "1"
+
+    def tearDown(self):
+        if self._hide_prev is None:
+            os.environ.pop("STRATA_INKLING_HIDE_REASONING", None)
+        else:
+            os.environ["STRATA_INKLING_HIDE_REASONING"] = self._hide_prev
+
     def test_streaming_thinking_discarded_and_text_byte_by_byte(self):
         raw = (
             "<|message_model|><|content_thinking|>Let me check 2 + 2 = 4.<|end_message|>"
@@ -77,15 +89,49 @@ class TestInklingDialect(unittest.TestCase):
         calls = [ev.call for ev in events if ev.kind == "tool_call" and ev.call is not None]
         self.assertEqual([c.arguments["path"] for c in calls], ["a.py", "b.py"])
 
-    def test_no_thinking_mode_always_off(self):
-        # Inkling-2-Mini has no thinking mode: default is off ("none") and every input normalizes to "none"
-        for level in (None, "", "none", "off", "minimal", "low", "medium", "high", "max", "xhigh", 0.0, 0.9):
-            self.assertEqual(inkling_dialect.normalize_effort(level), "none")
-        self.assertEqual(inkling_dialect.template_kwargs({}), {"enable_thinking": False, "reasoning_effort": "none"})
-        for level in ("none", "minimal", "low", "medium", "high", "max"):
-            got = inkling_dialect.template_kwargs({"reasoning_effort": level})
-            self.assertEqual(got, {"enable_thinking": False, "reasoning_effort": "none"})
-        self.assertEqual(inkling_dialect.template_kwargs({"enable_thinking": True, "thinking_mode": "high"}), {"enable_thinking": False, "reasoning_effort": "none"})
+    def test_reasoning_surfaces_by_default_gfx906(self):
+        # Strata-GFX906 default: the thinking channel streams out as reasoning, the answer as content
+        os.environ.pop("STRATA_INKLING_HIDE_REASONING", None)
+        raw = ("<|message_model|><|content_thinking|>Let me check 2 + 2 = 4.<|end_message|>"
+               "<|message_model|><|content_text|>The answer is 4.<|end_message|><|content_model_end_sampling|>")
+        d = inkling_dialect.InklingDialect()
+        chunks = d.feed_channels(raw, final=True)
+        self.assertEqual("".join(c for k, c in chunks if k == "reasoning"), "Let me check 2 + 2 = 4.")
+        self.assertEqual("".join(c for k, c in chunks if k == "content").strip(), "The answer is 4.")
+        self.assertEqual(inkling_dialect.InklingDialect().feed(raw, final=True).strip(),
+                         "<think>Let me check 2 + 2 = 4.</think>The answer is 4.")
+        # truncated inside thinking: the reasoning is not repeated by the #6682 fallback
+        cut = inkling_dialect.InklingDialect()
+        part = cut.feed_channels("<|message_model|><|content_thinking|>Still thinking", final=False)
+        part += cut.feed_channels("", final=True, reason="length")
+        self.assertEqual("".join(c for k, c in part if k == "reasoning"), "Still thinking")
+
+    def test_effort_follows_client_then_config_then_template(self):
+        # Strata-GFX906 (AtomicChat's card): the client's reasoning_effort is honored; unset = the config's default,
+        # else the template's own 0.9; enable_thinking false = none.
+        for off in (False, "none", "off", "no_think", "0", 0, 0.0):
+            self.assertEqual(inkling_dialect.normalize_effort(off), "none")
+        for level in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            self.assertEqual(inkling_dialect.normalize_effort(level), level)
+        self.assertEqual(inkling_dialect.normalize_effort(0.5), 0.5)
+        self.assertEqual(inkling_dialect.normalize_effort(1.5), 0.99)
+        for unset in (None, "", "bogus"):
+            self.assertIsNone(inkling_dialect.normalize_effort(unset))
+        try:
+            inkling_dialect.set_default_effort(None)
+            self.assertEqual(inkling_dialect.template_kwargs({}), {"enable_thinking": True})
+            self.assertEqual(inkling_dialect.template_kwargs({"reasoning_effort": "low"}),
+                             {"enable_thinking": True, "reasoning_effort": "low"})
+            self.assertEqual(inkling_dialect.template_kwargs({"reasoning_effort": "none"}),
+                             {"enable_thinking": False, "reasoning_effort": "none"})
+            self.assertEqual(inkling_dialect.template_kwargs({"enable_thinking": False, "reasoning_effort": "high"}),
+                             {"enable_thinking": False, "reasoning_effort": "none"})
+            inkling_dialect.set_default_effort("none")
+            self.assertEqual(inkling_dialect.template_kwargs({}), {"enable_thinking": False, "reasoning_effort": "none"})
+            self.assertEqual(inkling_dialect.template_kwargs({"reasoning_effort": "medium"})["reasoning_effort"], "medium")
+            self.assertFalse(inkling_dialect.thinking_on({}))
+        finally:
+            inkling_dialect.set_default_effort(None)
 
     def test_chat_template_empty_kwargs_forces_effort_zero_and_caps_no_reasoning(self):
         import tempfile
@@ -109,7 +155,9 @@ class TestInklingDialect(unittest.TestCase):
             p.write_text(tpl_src, encoding="utf-8")
             tpl = frontend.ChatTemplate(p)
             rendered = tpl.render([{"role": "user", "content": "hi"}])
-            self.assertIn("Thinking effort level: 0<|end_message|>", rendered)
+            self.assertIn("Thinking effort level: 0.9<|end_message|>", rendered)   # the template's own default
+            off = tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="none")
+            self.assertIn("Thinking effort level: 0<|end_message|>", off)
             self.assertFalse(tpl.caps["supports_preserve_reasoning"])
             self.assertTrue(tpl.caps["supports_tools"])
 
@@ -244,6 +292,8 @@ class TestInklingDialect(unittest.TestCase):
             "<|message_user|><|content_text|>Say hello in five words.<|end_message|>"
         )
         plain = inkling_dialect.finish_prompt(base_prompt, has_tools=False)
+        # Thinking on (effort > 0): the model opens its own turn, so nothing is appended
+        self.assertEqual(inkling_dialect.finish_prompt(base_prompt, has_tools=True, thinking=True), base_prompt)
         self.assertTrue(plain.endswith("<|message_model|><|content_text|>"))
         # Idempotent
         self.assertEqual(inkling_dialect.finish_prompt(plain, has_tools=False), plain)

@@ -533,6 +533,15 @@ __global__ void gdn_l2_kernel(float* __restrict__ h, float eps) {
 }
 constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;  // value columns per block kernel / blocks per head
+// 2026-11-09 (2x MI50, gfx906): gdn_rec_cols_pipe_kernel takes 152 VGPRs there - one wave per SIMD, so a CU holds two of
+// its 128-thread blocks and the 192 blocks of a layer (HV * NCB) run in two rounds, each walking the whole chunk (35 ms
+// of an 8192-token chunk, 6 % of the first card's prompt time).  MINW = 2 caps it to 128 VGPRs (HIP: __launch_bounds__'
+// second argument is waves per SIMD) so all 192 fit at once - at the price of spills (34 VGPRs).  Opt-in, by
+// measurement: STRATA_GDN_REC_BOUND=2.  The same instructions on the same values: the same bits.
+inline int gdn_rec_minw() {
+    static const int v = [] { const char* e = std::getenv("STRATA_GDN_REC_BOUND"); return e != nullptr && std::atoi(e) == 2 ? 2 : 1; }();
+    return v;
+}
 // v100/gdn-chunk: Volta-only (sm_70), inside the experimental build.  Main's recurrence kernels above are
 // untouched for every other architecture; the chain-split is dispatched only when the device is cc 7.0.
 #if defined(STRATA_EXPERIMENTAL_SM60)
@@ -692,7 +701,8 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_kernel(float* __restrict
 // gdn_rec_cols_kernel with the next token's inputs (q/k rows, v, gate, beta) loaded into registers while this token
 // computes (software pipelining).  The same arithmetic in the same order: the same bits, and the same CB-column split.
 // STRATA_GDN_PIPELINE=0: gdn_rec_cols_kernel.
-__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __restrict__ state, const float* __restrict__ h,
+template <int MINW>
+__global__ void __launch_bounds__(CB * RG, MINW) gdn_rec_cols_pipe_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                       const float* __restrict__ gate,
                                                                       const float* __restrict__ beta,
                                                                       float* __restrict__ oc_out, int64_t T) {
@@ -747,6 +757,82 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+// STRATA_GDN_REC_RG8=1 (2026-11-09, opt-in, gfx906): gdn_rec_cols_pipe_kernel with the state's 128 rows over 8 row groups
+// of 16 instead of 4 of 32 (blocks of 256 threads): half the per-thread state and half the dependent FMA chain per token,
+// about half the registers (152 VGPRs there -> one wave per SIMD and two rounds of the 192 blocks of a layer; this fits
+// several waves per SIMD and one round).  k.S and q.S add 8 partial sums of 16 products instead of 4 of 32: FP32-level,
+// not bit-exact.
+constexpr int RG8 = 8, RPG8 = S / RG8;
+__global__ void __launch_bounds__(CB * RG8, 2) gdn_rec_cols_pipe8_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                                         const float* __restrict__ gate,
+                                                                         const float* __restrict__ beta,
+                                                                         float* __restrict__ oc_out, int64_t T) {
+    __shared__ float sk[S], sq[S], red[RG8][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    float s[RPG8];
+    float* base = state + ((size_t) (rg * RPG8) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG8; ++r) s[r] = base[r * rs];
+    float nq = 0.0f, nk = 0.0f, nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * C;
+        if (tid < S) { nq = ht[qh * S + tid]; nk = ht[HK * S + qh * S + tid]; }
+        nv = ht[2 * HK * S + head * S + col];
+        ng = gate[t * HV + head];
+        nb = beta[t * HV + head];
+    };
+    if (T > 0) fetch(0);
+    for (int64_t t = 0; t < T; ++t) {
+        const float cq = nq, ck = nk, cv = nv, cg = ng, cbt = nb;
+        __syncthreads();
+        if (tid < S) { sq[tid] = cq; sk[tid] = ck; }
+        __syncthreads();
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG8; ++r) kv = fmaf(s[r], sk[rg * RPG8 + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        float kv_col = 0.0f;
+#pragma unroll
+        for (int i = 0; i < RG8; ++i) kv_col += red[i][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG8; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG8 + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG8 + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) {
+            float oo = 0.0f;
+#pragma unroll
+            for (int i = 0; i < RG8; ++i) oo += red[i][c];
+            oc_out[t * HV * S + head * S + col] = oo * rsqrtf((float) S);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPG8; ++r) base[r * rs] = s[r];
+}
+// the pipelined recurrence as configured: STRATA_GDN_REC_RG8=1, else STRATA_GDN_REC_BOUND=2, else the default kernel
+inline void launch_gdn_rec_pipe(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
+                                cudaStream_t s) {
+    static const bool rg8 = [] {
+        const char* e = std::getenv("STRATA_GDN_REC_RG8");
+        const bool on = e != nullptr && e[0] == '1';
+        if (on) std::fprintf(stderr, "strata prefill: STRATA_GDN_REC_RG8=1: the GDN recurrence over 8 row groups (FP32-level)\n");
+        return on;
+    }();
+    if (rg8) gdn_rec_cols_pipe8_kernel<<<HV * NCB, dim3(CB, RG8), 0, s>>>(state, h, gate, beta, y, T);
+    else if (gdn_rec_minw() == 2) gdn_rec_cols_pipe_kernel<2><<<HV * NCB, dim3(CB, RG), 0, s>>>(state, h, gate, beta, y, T);
+    else gdn_rec_cols_pipe_kernel<1><<<HV * NCB, dim3(CB, RG), 0, s>>>(state, h, gate, beta, y, T);
 }
 // v100/gdn-chunk: gdn_rec_cols_pipe_kernel with the two 32-deep FMA chains (k^T W and q^T W) split into 4
 // accumulators each.  The chain is the recurrence's per-token floor (a 32-step dependent FFMA chain is ~128
@@ -3158,8 +3244,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         const int64_t T64 = T - T % 64;
         gdn_chunk_recurrence(state, h, gate, beta, y, T64, stream);
         if (T > T64)
-            gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
-                state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64);
+            launch_gdn_rec_pipe(state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64, (cudaStream_t) stream);
         if (with_out)
             gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
     } else if (warp_rec) {
@@ -3217,7 +3302,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                     sel = kGdnKeyHead;
                 } else why = "keyhead kernel not eligible here (needs sm_80+ with all 64 blocks resident, or STRATA_GDN_KEYHEAD=0 is set)";
             } else if (force == kGdnPipe) {
-                gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                launch_gdn_rec_pipe(state, h, gate, beta, y, T, cs);
                 sel = kGdnPipe;
             } else if (force == kGdnCols) {
                 gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
@@ -3247,7 +3332,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                     gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
                     sel = kGdnKeyHead;
                 } else if (pipe) {   // the software-pipelined loads (same bits)
-                    gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                    launch_gdn_rec_pipe(state, h, gate, beta, y, T, cs);
                     sel = kGdnPipe;
                 } else {
                     gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
@@ -3261,7 +3346,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         if (sel == kGdnNone) { check("gdn_recurrence (forced path not eligible: nothing launched)"); return; }
 #else
         if (pipe)   // the software-pipelined loads (same bits)
-            gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+            launch_gdn_rec_pipe(state, h, gate, beta, y, T, (cudaStream_t) stream);
         else
             gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
 #endif

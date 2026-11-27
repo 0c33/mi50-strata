@@ -18,6 +18,8 @@ and multiline code losslessly while reusing all downstream OpenAI / Anthropic / 
 """
 from __future__ import annotations
 
+import os
+
 import json
 import re
 
@@ -128,6 +130,8 @@ class InklingDialect:
         self._think_acc = ""
         self._end_ws = ""
         self._emitted_visible = False
+        self._emitted_reasoning = False   # thinking already streamed as reasoning (no #6682 repeat)
+        self._surface = surface_reasoning()
         self.calls = 0
         self._in_think = False
 
@@ -233,8 +237,12 @@ class InklingDialect:
         if not chunk:
             return
         if self.state == "think":
-            # Inkling-2-Mini has no thinking mode (off / "none" only): keep hidden unless truncated with no answer (#6682).
+            # Strata-GFX906 (AtomicChat's card: thinking by reasoning_effort): the thinking streams out as reasoning
+            # (reasoning_content), never as content. _think_acc still backs the truncation case (#6682).
             self._append_think(chunk)
+            if self._surface:
+                out.append(("reasoning", chunk))
+                self._emitted_reasoning = True
             return
         elif self.state == "think_end":
             # Lookahead after <|end_message|> in thinking (#6675): only another structural tag confirms end-of-thinking;
@@ -243,6 +251,9 @@ class InklingDialect:
                 self._end_ws += chunk
                 return
             self._append_think(END_MSG + self._end_ws + chunk)
+            if self._surface:
+                out.append(("reasoning", END_MSG + self._end_ws + chunk))
+                self._emitted_reasoning = True
             self._end_ws = ""
             self.state = "think"
             return
@@ -368,7 +379,8 @@ class InklingDialect:
                     self.calls += 1
                 out.append(("content", rendered))
                 self._emitted_visible = True
-        elif reason == "length" and self.state in ("think", "think_end") and not self._emitted_visible and self._think_acc.strip():
+        elif (reason == "length" and self.state in ("think", "think_end") and not self._emitted_visible
+              and not self._emitted_reasoning and self._think_acc.strip()):
             # #6682: when max_tokens expires inside <|content_thinking|> before any visible answer or tool call,
             # surface the truncated thinking in the reasoning channel instead of a silent empty 200 OK.
             out.append(("reasoning", self._think_acc))
@@ -396,25 +408,83 @@ def translate(text: str) -> str:
     return InklingDialect().feed(text, final=True)
 
 
-# ---- thinking mode: Inkling-2-Mini has NO thinking mode (default is off / "none", and that's it) ----
-DEFAULT_EFFORT = "none"
-EFFORT = {
-    "none": "none", "off": "none", "no_think": "none", "disabled": "none", "false": "none", "0": "none", "0.0": "none",
-}
+# ---- thinking: Inkling-2-Mini's chat_template.jinja reads reasoning_effort (none, minimal, low, medium, high, xhigh,
+# max, or a number in [0, 0.99]); unset, the template's own default is 0.9. AtomicChat's model card: "Thinking is set by
+# the chat template's reasoning_effort ... (default 0.9). Pass it as chat_template_kwargs". Strata-GFX906 (owner
+# 2026-11-24, "run it as atomicchat said"):
+# - a client's effort (reasoning_effort, or enable_thinking false) is honored;
+# - unset, it falls back to the run config's "reasoning_effort" (set_default_effort), else the template's own 0.9;
+# - effort none / 0 keeps the non-thinking opener of #6612/#6627 (finish_prompt), because none alone does not stop it.
+DEFAULT_EFFORT = "none"   # the "off" spelling (frontend's thinking-off request)
+EFFORT_LEVELS = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
+EFFORT = {"none": "none", "off": "none", "no_think": "none", "disabled": "none", "false": "none", "0": "none",
+          "0.0": "none", **{k: k for k in EFFORT_LEVELS if k != "none"}}
+TEMPLATE_DEFAULT_EFFORT = 0.9
+_default_effort = None    # the run config's "reasoning_effort" (None = the template's own default)
 
 
-def normalize_effort(value=None) -> str:
-    """Inkling-2-Mini has no thinking mode: always normalizes to `"none"` (`Thinking effort level: 0`)."""
-    return DEFAULT_EFFORT
+def surface_reasoning() -> bool:
+    """Strata-GFX906: thinking streams out as reasoning (reasoning_content) unless STRATA_INKLING_HIDE_REASONING=1
+    keeps it hidden as upstream Strata did."""
+    return os.environ.get("STRATA_INKLING_HIDE_REASONING", "").strip().lower() not in ("1", "true", "yes", "on")
+
+
+def normalize_effort(value=None):
+    """A client's thinking effort as Inkling's template takes it: a level name, a number in [0, 0.99], or None when it
+    is unset or unknown (the configured default applies)."""
+    if value is None or isinstance(value, bool):
+        return "none" if value is False else None
+    if isinstance(value, (int, float)):
+        v = min(0.99, max(0.0, float(value)))
+        return "none" if v == 0.0 else v
+    key = str(value).strip().lower()
+    if key == "":
+        return None
+    if key in EFFORT:
+        return EFFORT[key]
+    try:
+        return normalize_effort(float(key))
+    except ValueError:
+        return None
+
+
+def set_default_effort(value) -> None:
+    """The run config's default effort for requests that set none (None: the template's own 0.9)."""
+    global _default_effort
+    _default_effort = normalize_effort(value)
+
+
+def effort_number(effort) -> float:
+    """The effort as the template's number (None = the template's own default)."""
+    if effort is None:
+        return TEMPLATE_DEFAULT_EFFORT
+    if isinstance(effort, str):
+        return EFFORT_LEVELS.get(effort, TEMPLATE_DEFAULT_EFFORT)
+    return float(effort)
 
 
 def template_kwargs(kwargs: dict) -> dict:
-    """Normalize kwargs for Inkling-2-Mini's chat_template.jinja: always enforces thinking off (`reasoning_effort="none"`)."""
+    """Kwargs for Inkling-2-Mini's chat_template.jinja: the request's effort (enable_thinking false = none), else the
+    configured default, else the template's own; enable_thinking says whether the model will think."""
     out = dict(kwargs)
     out.pop("thinking_mode", None)
-    out["enable_thinking"] = False
-    out["reasoning_effort"] = DEFAULT_EFFORT
+    if out.get("enable_thinking") is False:
+        eff = "none"
+    else:
+        eff = normalize_effort(out.get("reasoning_effort"))
+        if eff is None:
+            eff = _default_effort
+    if eff is None:
+        out.pop("reasoning_effort", None)
+    else:
+        out["reasoning_effort"] = eff
+    out["enable_thinking"] = effort_number(eff) > 0.0
     return out
+
+
+def thinking_on(kwargs: dict) -> bool:
+    """True when the rendered request lets the model think (its effort is above 0)."""
+    return template_kwargs(kwargs)["enable_thinking"]
 
 
 def prepare_messages(messages: list[dict]) -> list[dict]:
@@ -448,7 +518,7 @@ def prepare_messages(messages: list[dict]) -> list[dict]:
     return out
 
 
-def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False) -> str:
+def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False, thinking: bool = False) -> str:
     """Append an explicit non-thinking turn opener to a rendered Inkling-2-Mini prompt (#6612, #6620, #6627).
 
     Inkling-2-Mini's `chat_template.jinja` ends at `<|end_message|>` with no assistant opener, so even with
@@ -461,7 +531,7 @@ def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False)
       tokens or looping inside hidden thinking.
     Idempotent if the prompt already carries an opener or when a forced tool-call opener will be appended.
     """
-    if not prompt or forced:
+    if not prompt or forced or thinking:   # thinking: the model opens its own turn and thinks first
         return prompt
     empty_think = f"{MSG_MODEL}{CONTENT_THINK}{END_MSG}"
     if prompt.endswith((CONTENT_TEXT, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, empty_think)):

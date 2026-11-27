@@ -180,6 +180,15 @@ int main(int argc, char** argv) {
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
                     ndiff ? "DIFFERS" : "bitwise equal");
         if (ndiff) {
+            double mx = 0, md = 0, num = 0, den = 0;   // 2026-11-11: the difference on the outputs' scale
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = (double) ref[i] - got[i];
+                mx = std::fmax(mx, std::fabs((double) ref[i]));
+                md = std::fmax(md, std::fabs(d));
+                num += d * d;
+                den += (double) ref[i] * ref[i];
+            }
+            std::printf("          max |diff| / max |ref| %.2e, relative RMS %.2e\n", mx > 0 ? md / mx : md, den > 0 ? std::sqrt(num / den) : 0.0);
             std::printf("          %zu of %zu outputs differ, worst rel %.2e\n", ndiff, ref.size(), worst);
             ++failures;
         }

@@ -1,7 +1,16 @@
 # engine/src/inkling2/hip/CMakeLists.txt - Multi-Gen AMD ROCm/HIP Backend plugin for strata-inkling
 # Supports RDNA4 (gfx1200/1201), RDNA3/3.5 (gfx1100/1101/1102, gfx1103 780M, gfx1150 890M, gfx1151 Strix Halo),
 # and RDNA2 (gfx1030/1031/1032, zero WMMA intrinsics).
+# gfx906 (MI50/Vega 20, wave64) is built through the engine's STRATA_HIP_GFX906 lane: the source
+# compiles unchanged for it (INK_HAS_WMMA stays off, INK_HAS_SDOT4 is on for __gfx906__, and the
+# RDNA-only intrinsics are guarded), so no separate source tree is needed.
 # MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
+
+# gfx906 lane: STRATA_HIP_GFX906 never sets STRATA_ENABLE_HIP (root CMake forbids both), so the
+# RDNA default list must not leak into a gfx906-only build, and hipcc must target gfx906 alone.
+if(STRATA_HIP_GFX906 AND (NOT DEFINED STRATA_HIP_ARCHS OR "${STRATA_HIP_ARCHS}" STREQUAL ""))
+  set(STRATA_HIP_ARCHS "gfx906")
+endif()
 
 if(NOT DEFINED STRATA_HIP_ARCHS OR "${STRATA_HIP_ARCHS}" STREQUAL "")
   set(STRATA_HIP_ARCHS "gfx1200;gfx1201;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1172;gfx1250;gfx1030;gfx1031;gfx1032")

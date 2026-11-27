@@ -337,6 +337,16 @@ def _build_mini_inkling_strata(out_path: Path, vision_path: Path) -> None:
 
 
 class TestInklingServing(unittest.TestCase):
+    def setUp(self):   # upstream's hidden-thinking mode: these tests check parsing with the thinking kept hidden
+        self._hide_prev = os.environ.get("STRATA_INKLING_HIDE_REASONING")
+        os.environ["STRATA_INKLING_HIDE_REASONING"] = "1"
+
+    def tearDown(self):
+        if self._hide_prev is None:
+            os.environ.pop("STRATA_INKLING_HIDE_REASONING", None)
+        else:
+            os.environ["STRATA_INKLING_HIDE_REASONING"] = self._hide_prev
+
     def test_shape_engine_registration(self):
         self.assertEqual(shape_engine.INKLING_SHAPE, "inkling2")
         self.assertTrue(shape_engine.exe_name("inkling2").startswith("strata-inkling"))
@@ -397,9 +407,11 @@ class TestInklingServing(unittest.TestCase):
         self.assertIn("a < b && c > 0", calls2[0].arguments["code"])
 
     def test_reasoning_effort_and_parallel_64_args(self):
-        # Inkling-2-Mini has no thinking mode: default is off ("none") and every input normalizes to "none".
-        for k in ("none", "off", "minimal", "low", "medium", "high", "max"):
+        # Strata-GFX906 (AtomicChat's card): the off spellings normalize to "none", the levels stay as they are.
+        for k in ("none", "off"):
             self.assertEqual(inkling_dialect.normalize_effort(k), "none")
+        for k in ("minimal", "low", "medium", "high", "max"):
+            self.assertEqual(inkling_dialect.normalize_effort(k), k)
         cfg = {"arch": "inkling2_loop", "exe": "component:strata-inkling", "args": ["--native", "m.strata"], "parallel": 64}
         self.assertEqual(srv_engines.parallel_args(cfg, list(cfg["args"])), ["--parallel", "64"])
         self.assertTrue(inkling_kind.is_inkling(cfg))

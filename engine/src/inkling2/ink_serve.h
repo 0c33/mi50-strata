@@ -398,6 +398,7 @@ private:
 struct ActiveReq {
     bool active = false;
     bool is_solo = false;       // GEN vs BGEN / GENERATE
+    uint64_t last_used = 0;     // Strata-GFX906: when a request last started in this slot (solo slot choice)
     bool is_ext_gen = false;    // GENERATE <req_id>
     std::string req_id;
     int slot = 0;
@@ -520,9 +521,24 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.active = false;
     };
 
+    // Strata-GFX906 (2026-11-24): how much of `ids` slot request `r` can resume (its held stream, or its prompt-end
+    // checkpoint), with the same rules as prepare_req below.
+    uint64_t use_clock = 0;
+    auto reusable_prefix = [&](const auto& r, const std::vector<int32_t>& ids) -> int {
+        int best = 0;
+        const int n = static_cast<int>(ids.size());
+        if (!r.cached_prefix.empty() && static_cast<int>(r.cached_prefix.size()) < n &&
+            std::equal(r.cached_prefix.begin(), r.cached_prefix.end(), ids.begin()))
+            best = static_cast<int>(r.cached_prefix.size());
+        if (!r.prompt_ckpt_prefix.empty() && static_cast<int>(r.prompt_ckpt_prefix.size()) < n &&
+            std::equal(r.prompt_ckpt_prefix.begin(), r.prompt_ckpt_prefix.end(), ids.begin()))
+            best = std::max(best, static_cast<int>(r.prompt_ckpt_prefix.size()));
+        return best;
+    };
     auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
         rq.active = true;
         rq.is_solo = (pg.cmd == "GEN");
+        rq.last_used = ++use_clock;
         rq.is_ext_gen = (pg.cmd == "GENERATE");
         rq.req_id = pg.req_id;
         rq.slot = pg.slot;
@@ -681,6 +697,30 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (!parse_gen_cmd(line, pg, perr)) {
                 proto("ERR %s", perr.c_str());
                 return true;
+            }
+            if (pg.cmd == "GEN" && P > 1 && pg.images.empty()) {
+                // Strata-GFX906 (2026-11-24): a solo request always ran in slot 0, so a chat app's side request between two
+                // turns (Open WebUI's title / tags) reset slot 0 and dropped the chat's prompt checkpoint: the next turn read
+                // the whole conversation again. Now: the idle slot that can resume the longest start of this prompt, else an
+                // empty slot, else the one used longest ago.
+                int best = -1, best_m = 0;
+                for (int s = 0; s < P; ++s) {
+                    if (reqs[s].active) continue;
+                    const int m = reusable_prefix(reqs[s], pg.ids);
+                    if (m > best_m) { best_m = m; best = s; }
+                }
+                if (best < 0) {
+                    uint64_t oldest = 0;
+                    for (int s = 0; s < P; ++s) {
+                        if (reqs[s].active) continue;
+                        // empty first, then small holdings (a side request's), then large conversations (2,048+
+                        // tokens, as server.py's SIDE_REQUEST_MIN), each by least recent use
+                        const size_t held = std::max(reqs[s].cached_prefix.size(), reqs[s].prompt_ckpt_prefix.size());
+                        const uint64_t key = held == 0 ? 0 : ((held >= 2048 ? (1ull << 62) : 0ull) + reqs[s].last_used);
+                        if (best < 0 || key < oldest) { oldest = key; best = s; }
+                    }
+                }
+                if (best >= 0) pg.slot = best;
             }
             if (pg.cmd == "GENERATE") {
                 int free_s = -1;
