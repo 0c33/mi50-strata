@@ -9,6 +9,9 @@
 #ifndef CUBLAS_TENSOR_OP_MATH
 #define CUBLAS_TENSOR_OP_MATH 0
 #endif
+#ifndef cublasGemmStridedBatchedEx
+#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
+#endif
 #ifndef CUBLAS_GEMM_DEFAULT_TENSOR_OP
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP CUBLAS_GEMM_DEFAULT
 #endif

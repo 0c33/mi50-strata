@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIPBLAS
 #include "sk_cublas_ctx.hip.h"
 #endif
 
@@ -2061,7 +2061,7 @@ static int max_keys_of(const MlaAttnArgs& a) {
 size_t mla_workspace_bytes(const MlaAttnArgs& a) { return mla_workspace_bytes(a.M, a.NH, max_keys_of(a)); }
 int mla_choose_splits(const MlaAttnArgs& a) { return choose_splits(a.M, a.NH, max_keys_of(a)); }
 
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIPBLAS
 // Pack q_nope[t0..t0+mt)[h][192] (f32) -> q_hm[h][dt][192] (f16) and RoPE q_pe[t0..t0+mt)[h][64] -> qa[t0+dt][h][512..576)
 __global__ void __launch_bounds__(256) k_mla_pack_qnope_rope(const float* __restrict__ q_b, __half* __restrict__ q_hm, __half* __restrict__ qa, int t0, int mt, int NH, int p0, float theta) {
     const int h = blockIdx.x, dt = blockIdx.y, tid = threadIdx.x;
@@ -2169,7 +2169,7 @@ static int cublas_mla_mode() {
 }
 
 void mla_prep_q(hipStream_t s, const float* q_b, const __half* wk_b, __half* qa, int M, int NH, int p0, float theta) {
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIPBLAS
     if (!g_mla_force_simple && cublas_mla_mode() >= 2 && M >= skd::cublas_pf_min_m() && mla_prep_q_cublas(s, q_b, wk_b, qa, M, NH, p0, theta)) return;
 #endif
     constexpr int TT = 8;
@@ -2260,6 +2260,9 @@ void mla_vup(hipStream_t s, const __half* ctx, const __half* wv_b, const float* 
 #if HY4_CUDA
         if (cublas_mla_mode() >= 1 && M >= skd::cublas_pf_min_m() && mla_vup_cublas(s, ctx, wv_b, gate, o, M, NH)) return;
 #else
+#if HY4_HIPBLAS
+        if (cublas_mla_mode() >= 1 && M >= skd::cublas_pf_min_m() && mla_vup_cublas(s, ctx, wv_b, gate, o, M, NH)) return;
+#endif
         if (!HY4_MMA || hy4_is_rdna2()) {
             hipLaunchKernelGGL(k_head_gemm_rdna2<1>, dim3(MLA_VHEAD / 64, (M + 63) / 64, NH), dim3(256), 0, s, (const void*)ctx, wv_b, gate, o, M, NH, 0, 0.f);
             return;

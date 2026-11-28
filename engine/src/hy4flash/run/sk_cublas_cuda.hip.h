@@ -6,6 +6,22 @@
 #if HY4_CUDA || HY4_HIPBLAS
 namespace hy4 {
 namespace skd {
+#if !HY4_MMA
+// skwmma.hip.h holds dequant8_h under HY4_MMA only; the no-WMMA gfx906 build gets the same 8-weight decode here
+template <int FMT>
+__device__ __forceinline__ void dequant8_h(const uint8_t* blk, int u, float eff, uint4& out) {
+    uint32_t wp[4];
+    decode_w8<FMT>(blk + 6, u, wp);
+    uint32_t r[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float a, b;
+        h2_unpack(wp[i], a, b);
+        r[i] = h2_pack(a * eff, b * eff);
+    }
+    out = make_uint4(r[0], r[1], r[2], r[3]);
+}
+#endif
 
 template <int FMT>
 __global__ void __launch_bounds__(256) k_dequant_sk_to_fp16(const uint8_t* __restrict__ W, __half* __restrict__ out, int n0, int n_tile, int nsb) {
