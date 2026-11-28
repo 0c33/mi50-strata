@@ -3,7 +3,7 @@
 #include "sk_cublas_ctx.hip.h"
 #include "skwmma.hip.h"
 
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIPBLAS
 namespace hy4 {
 namespace skd {
 

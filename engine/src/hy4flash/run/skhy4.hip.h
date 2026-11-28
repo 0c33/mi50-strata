@@ -18,7 +18,7 @@
 #if HY4_CUDA && HY4_MMA
 #include "sk_int8_cuda.hip.h"
 #endif
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIPBLAS
 #include "sk_cublas_cuda.hip.h"
 #endif
 
@@ -54,6 +54,10 @@ inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const 
         linear_h_gemv(s, fmt, W, N, K, X, Y, M);
     }
 #if !HY4_CUDA
+#if HY4_HIPBLAS
+    // gfx906 prefill: dequant-to-FP16 tiles + hipBLAS GEMM; on any failure the no-WMMA kernel below recomputes Y in full
+    else if (hy4_is_rdna2() && M >= skd::cublas_pf_min_m() && skd::linear_h_cublas(s, fmt, W, N, K, X, Y, M)) {}
+#endif
     else if (hy4_is_rdna2()) linear_h_rdna2(s, fmt, W, N, K, X, Y, M);
 #endif
 #if HY4_MMA

@@ -326,6 +326,17 @@ __device__ __forceinline__ const void* shfl_ptr(const void* p, int src) {
 #ifndef HY4_CUDA
 #define HY4_CUDA 0
 #endif
+// HY4_HIPBLAS: the CUDA build's prefill route (sk_cublas_ctx / sk_cublas_cuda: a side stream dequantizes the weight tile
+// to FP16 while (hip|cu)BLAS runs the GEMM) on the gfx906 build, where the alternative is the generic no-WMMA kernels.
+// The cuBLAS names map to hipBLAS through include/strata/platform/hip_compat (first on the include path in that build,
+// and strata-hy4 links CUDA::cublas = roc::hipblas there). HY4_CUBLAS_PF=0 turns it off at run time.
+#ifndef HY4_HIPBLAS
+#if defined(STRATA_HIP_GFX906) && STRATA_HIP_GFX906
+#define HY4_HIPBLAS 1
+#else
+#define HY4_HIPBLAS 0
+#endif
+#endif
 // HY4_HIP_PEERS: 1 builds the multi-GPU expert split (`--gpus 0,1`; experts on peer AMD GPUs) by default on HIP.
 #ifndef HY4_HIP_PEERS
 #define HY4_HIP_PEERS 1

@@ -3,8 +3,16 @@
 #pragma once
 #include "hy4_gpu.h"
 
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIPBLAS
 #include <cublas_v2.h>
+#if HY4_HIPBLAS
+#ifndef CUBLAS_TENSOR_OP_MATH
+#define CUBLAS_TENSOR_OP_MATH 0
+#endif
+#ifndef CUBLAS_GEMM_DEFAULT_TENSOR_OP
+#define CUBLAS_GEMM_DEFAULT_TENSOR_OP CUBLAS_GEMM_DEFAULT
+#endif
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -104,4 +112,4 @@ inline CublasPfState& cublas_pf() {
 
 }  // namespace skd
 }  // namespace hy4
-#endif  // HY4_CUDA
+#endif  // HY4_CUDA || HY4_HIPBLAS

@@ -1773,7 +1773,7 @@ public:
         if (hyb) vcache_init();
         if (hyb && (!getenv("HY4_PF_STREAM") || atoi(getenv("HY4_PF_STREAM")) != 0)) pf_init();  // last: the scratch takes what the other buffers left
         tune_init();
-#if HY4_CUDA
+#if HY4_CUDA || HY4_HIPBLAS
         skd::cublas_pf().ensure(st);
 #endif
 #if HY4_HAS_GRAPHS
