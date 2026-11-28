@@ -212,7 +212,8 @@ template <int A, int B> struct cmin { static constexpr int v = A < B ? A : B; };
 template <int MT>
 __global__ void __launch_bounds__(256) k_moe_gu_dec(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const __half* __restrict__ z,
                                                      const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
-                                                     const int* __restrict__ active, const int* __restrict__ nact, __half* __restrict__ h2, const float* __restrict__ zf) {
+                                                     const int* __restrict__ active, const int* __restrict__ nact, __half* __restrict__ h2, const float* __restrict__ zf,
+                                                     int rpw = 1) {
     if ((int)blockIdx.y >= *nact) return;
     const int e = active[blockIdx.y];
     const int n = cnt[e], base = off[e];
@@ -235,14 +236,17 @@ __global__ void __launch_bounds__(256) k_moe_gu_dec(const uint8_t* __restrict__ 
     }
     __syncthreads();
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + wave;
     const ExpertDev ed = ex[e];
     const uint8_t* body = sec4 + ed.body_off;
-    if (n <= 1) gu_dec_rows<1>(ed, body, r, xs, lane, n, base, h2);
-    else if (n <= 2) gu_dec_rows<cmin<2, MT>::v>(ed, body, r, xs, lane, n, base, h2);
-    else if (n <= 4) gu_dec_rows<cmin<4, MT>::v>(ed, body, r, xs, lane, n, base, h2);
-    else if (n <= 8) gu_dec_rows<cmin<8, MT>::v>(ed, body, r, xs, lane, n, base, h2);
-    else gu_dec_rows<MT>(ed, body, r, xs, lane, n, base, h2);
+    // HY4_MOE906: rpw rows per 32-lane group from one LDS fill of xs (grid x = MOE_D / (8 * rpw)); each row's math is unchanged
+    for (int q = 0; q < rpw; ++q) {
+        const int r = (blockIdx.x * 8 + wave) * rpw + q;
+        if (n <= 1) gu_dec_rows<1>(ed, body, r, xs, lane, n, base, h2);
+        else if (n <= 2) gu_dec_rows<cmin<2, MT>::v>(ed, body, r, xs, lane, n, base, h2);
+        else if (n <= 4) gu_dec_rows<cmin<4, MT>::v>(ed, body, r, xs, lane, n, base, h2);
+        else if (n <= 8) gu_dec_rows<cmin<8, MT>::v>(ed, body, r, xs, lane, n, base, h2);
+        else gu_dec_rows<MT>(ed, body, r, xs, lane, n, base, h2);
+    }
 }
 
 // stage 2: down. grid = (96, min(512,P)); each wave = 2 output rows
@@ -250,7 +254,7 @@ template <int MT>
 __global__ void __launch_bounds__(256) k_moe_dn_dec(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
                                                      const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
                                                      const int* __restrict__ active, const int* __restrict__ nact, const __half* __restrict__ h2,
-                                                     float* __restrict__ y) {
+                                                     float* __restrict__ y, int rpw = 1) {
     if ((int)blockIdx.y >= *nact) return;
     const int e = active[blockIdx.y];
     const int n = cnt[e], base = off[e];
@@ -266,12 +270,14 @@ __global__ void __launch_bounds__(256) k_moe_dn_dec(const uint8_t* __restrict__ 
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const ExpertDev ed = ex[e];
     const uint8_t* dn = sec4 + ed.body_off + ed.dn_off;
-    const int r0 = (blockIdx.x * 8 + wave) * 2;
-    if (n <= 1) dn_dec_rows<1>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else if (n <= 2) dn_dec_rows<cmin<2, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else if (n <= 4) dn_dec_rows<cmin<4, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else if (n <= 8) dn_dec_rows<cmin<8, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
-    else dn_dec_rows<MT>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+    for (int q = 0; q < rpw; ++q) {
+        const int r0 = ((blockIdx.x * 8 + wave) * rpw + q) * 2;
+        if (n <= 1) dn_dec_rows<1>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+        else if (n <= 2) dn_dec_rows<cmin<2, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+        else if (n <= 4) dn_dec_rows<cmin<4, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+        else if (n <= 8) dn_dec_rows<cmin<8, MT>::v>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+        else dn_dec_rows<MT>(ed, dn, r0, xs, lane, n, base, pairs, topk_w, y);
+    }
 }
 
 // ---------------------------------------------------------------- one-token decode (M = 1) kernels, "slot record" path
@@ -1514,10 +1520,11 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         hipLaunchKernelGGL(skd::k_moe_dn_dec1_wl, dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, experts, topk_w, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, w.y);
         if (M > 1) {
             const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
+            static const int rpw = [] { const char* e = getenv("HY4_MOE906"); const int v = e ? atoi(e) : 1; return (v == 2 || v == 4 || v == 8) ? v : 1; }();
 #define HY4_DEC(MT)                                                                                                                                             \
-    hipLaunchKernelGGL((skd::k_moe_gu_dec<MT>), dim3(MOE_D / 8, em), dim3(256), 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2, w.h2, z_f32); \
-    hipLaunchKernelGGL((skd::k_moe_dn_dec<MT>), dim3(MOE_D / 16, em), dim3(256), 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2,   \
-                       w.h2, w.y)
+    hipLaunchKernelGGL((skd::k_moe_gu_dec<MT>), dim3(MOE_D / (8 * rpw), em), dim3(256), 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2, w.h2, z_f32, rpw); \
+    hipLaunchKernelGGL((skd::k_moe_dn_dec<MT>), dim3(MOE_D / (16 * rpw), em), dim3(256), 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.wl64, w.wcnt + 2,   \
+                       w.h2, w.y, rpw)
             if (M <= 2) { HY4_DEC(2); }
             else if (M <= 4) { HY4_DEC(4); }
             else if (M <= 8) { HY4_DEC(8); }
