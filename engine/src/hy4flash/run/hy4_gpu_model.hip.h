@@ -1056,10 +1056,47 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     }
     uint64_t hb = 0;
     const bool use_layer_owner = (g.layer_owner.size() == 42);
+    // HY4_EXPERT_PROFILE=<file>: lines "D|P <layer 1..41> <expert id> <count>" (the HY4_ROUTE_STATS output; alesha-pro's
+    // routing-profile.txt uses the same format). VRAM then takes each layer's experts in order of measured routing count per
+    // byte instead of the pack's stored rank order. The fill below stays rank-major over the layers; only the order inside a
+    // layer changes, so no routed expert id changes. P counts are weighted by HY4_EXPERT_PROFILE_PW (default 0.25).
+    std::vector<uint16_t> prank(N);
+    for (size_t i = 0; i < N; ++i) prank[i] = (uint16_t)(i % 512);
+    if (const char* pf = getenv("HY4_EXPERT_PROFILE")) {
+        std::vector<double> dc(N, 0.0), pc(N, 0.0);
+        size_t nlines = 0;
+        if (FILE* f = fopen(pf, "r")) {
+            char k = 0; int Lp = 0, e = 0; unsigned long long c = 0;
+            while (fscanf(f, " %c %d %d %llu", &k, &Lp, &e, &c) == 4) {
+                if (Lp < 1 || (size_t)Lp > N / 512 || e < 0 || e >= 512) continue;
+                if (k == 'D') dc[(size_t)(Lp - 1) * 512 + e] += (double)c;
+                else if (k == 'P') pc[(size_t)(Lp - 1) * 512 + e] += (double)c;
+                else continue;
+                ++nlines;
+            }
+            fclose(f);
+        }
+        const double pw = getenv("HY4_EXPERT_PROFILE_PW") ? atof(getenv("HY4_EXPERT_PROFILE_PW")) : 0.25;
+        if (nlines) {
+            for (size_t L = 0; L < N / 512; ++L) {
+                std::vector<std::pair<double, uint16_t>> s(512);
+                for (size_t r = 0; r < 512; ++r) {
+                    const size_t i = L * 512 + r;
+                    const size_t id = L * 512 + dir[i].expert_id;
+                    s[r] = {-(dc[id] + pw * pc[id] + 0.5) / (double)std::max<uint64_t>(al(dir[i].body_bytes), 1), (uint16_t)r};
+                }
+                std::stable_sort(s.begin(), s.end());
+                for (size_t r = 0; r < 512; ++r) prank[L * 512 + r] = s[r].second;
+            }
+            fprintf(stderr, "[load] expert placement from profile %s (%zu lines, P weight %.2f)\n", pf, nlines, pw);
+        } else {
+            fprintf(stderr, "[load] HY4_EXPERT_PROFILE %s: no usable lines, keeping the pack's rank order\n", pf);
+        }
+    }
     for (size_t r = 0; r < 512; ++r) {
         bool any_placed = false;
         for (size_t L = 0; L < N / 512; ++L) {
-            size_t i = L * 512 + r;
+            size_t i = L * 512 + prank[L * 512 + r];
             uint64_t sz = al(dir[i].body_bytes);
             int best_g = -1;
             if (use_layer_owner) {
@@ -1093,7 +1130,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         for (size_t r = 0; r < 512; ++r) {
             bool any_placed = false;
             for (size_t L = 0; L < N / 512; ++L) {
-                size_t i = L * 512 + r;
+                size_t i = L * 512 + prank[L * 512 + r];
                 if (owner[i] >= 0) continue;
                 uint64_t sz = al(dir[i].body_bytes);
                 int best_g = -1;
@@ -1145,7 +1182,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             bool cold = false;
             for (size_t r = 0; r < 512; ++r)
                 for (size_t L = 0; L < N / 512; ++L) {
-                    const size_t i = L * 512 + r;
+                    const size_t i = L * 512 + prank[L * 512 + r];
                     if (tier[i] != 2) continue;
                     const uint64_t sz = al(dir[i].body_bytes);
                     if (!cold && used2 + sz > budget) cold = true;

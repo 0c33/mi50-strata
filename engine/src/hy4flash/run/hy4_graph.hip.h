@@ -230,6 +230,57 @@ public:
     // opt-in tail-skip (STRATA_HY4_TAIL_SKIP / --tail-skip): 0 = OFF by default (100% lossless); 1..15 skips missed CPU-tier experts routed only at rank >= tail_skip
     int tail_skip = 0;
     uint64_t tail_skipped_pairs = 0;
+    // HY4_ROUTE_STATS=<file>: count routed (layer, expert) pairs, D = decode/verify (T <= 8), P = prefill, and add them to <file>
+    // at the end of a run in the "D|P <layer 1..41> <expert id> <count>" format HY4_EXPERT_PROFILE reads. Also reports the share
+    // of decode pairs whose expert was VRAM-resident (tier 0 or peer GPU). Prefill pays one small copy + wait per layer while on.
+    bool rs_on = false;
+    std::string rs_path;
+    std::vector<uint64_t> rs_dec, rs_pf;
+    uint64_t rs_pairs = 0, rs_hits = 0;
+    void rs_add(int ml, const int* cnt512, bool dec) {
+        if (ml < 0 || ml >= 41) return;
+        std::vector<uint64_t>& dst = dec ? rs_dec : rs_pf;
+        for (int e = 0; e < 512; ++e) {
+            const int c = cnt512[e];
+            if (c <= 0) continue;
+            const size_t gi = (size_t)ml * 512 + e;
+            dst[gi] += (uint64_t)c;
+            if (dec) {
+                rs_pairs += (uint64_t)c;
+                const int t = g.experts[gi].tier;
+                if (t == 0 || t == 4 || (gi < vram_flag.size() && vram_flag[gi])) rs_hits += (uint64_t)c;
+            }
+        }
+    }
+    void rs_dump() {
+        if (!rs_on) return;
+        if (rs_pairs)
+            fprintf(stderr, "[route] decode: %.1f%% of routed expert pairs were VRAM-resident (%llu / %llu)\n", 100.0 * (double)rs_hits / (double)rs_pairs,
+                    (unsigned long long)rs_hits, (unsigned long long)rs_pairs);
+        std::vector<uint64_t> d0(41 * 512, 0), p0(41 * 512, 0);
+        if (FILE* f = fopen(rs_path.c_str(), "r")) {
+            char k = 0; int L = 0, e = 0; unsigned long long c = 0;
+            while (fscanf(f, " %c %d %d %llu", &k, &L, &e, &c) == 4)
+                if (L >= 1 && L <= 41 && e >= 0 && e < 512 && (k == 'D' || k == 'P')) (k == 'D' ? d0 : p0)[(size_t)(L - 1) * 512 + e] += c;
+            fclose(f);
+        }
+        uint64_t nd = 0, np = 0;
+        for (size_t i = 0; i < d0.size(); ++i) { nd += rs_dec[i]; np += rs_pf[i]; d0[i] += rs_dec[i]; p0[i] += rs_pf[i]; }
+        const std::string tmp = rs_path + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "w");
+        if (!f) { fprintf(stderr, "[route] cannot write %s\n", tmp.c_str()); return; }
+        for (int pass = 0; pass < 2; ++pass)
+            for (size_t i = 0; i < d0.size(); ++i) {
+                const uint64_t c = pass ? p0[i] : d0[i];
+                if (c) fprintf(f, "%c %zu %zu %llu\n", pass ? 'P' : 'D', i / 512 + 1, i % 512, (unsigned long long)c);
+            }
+        fclose(f);
+        if (rename(tmp.c_str(), rs_path.c_str()) != 0) { fprintf(stderr, "[route] cannot rename %s\n", tmp.c_str()); return; }
+        fprintf(stderr, "[route] added %llu decode + %llu prefill pairs to %s\n", (unsigned long long)nd, (unsigned long long)np, rs_path.c_str());
+        std::fill(rs_dec.begin(), rs_dec.end(), 0);
+        std::fill(rs_pf.begin(), rs_pf.end(), 0);
+        rs_pairs = rs_hits = 0;
+    }
 
     // DFly2 hook: the top-index_topk key lists of target layers 25,29,33,37,41 for the last (up to 16) rows of the most recent forward chunk (hy4_dfly2.hip.h reads them)
     bool dfly_cap = false;
@@ -1596,6 +1647,9 @@ public:
             fprintf(stderr, "[hybrid] %llu experts (%.2f GB) in host RAM computed by %d CPU threads\n", (unsigned long long)cpu.resident_count(), cpu.arena_bytes() / 1e9, cpu.n_threads());
         }
         // STRATA_HY4_TAIL_SKIP: OFF by default (0); explicit opt-in only (1..15 skips CPU/cold-tier experts whose min rank in a verify/decode window is >= tail_skip)
+        if (const char* rs = std::getenv("HY4_ROUTE_STATS")) {
+            if (rs[0]) { rs_on = true; rs_path = rs; rs_dec.assign(41 * 512, 0); rs_pf.assign(41 * 512, 0); }
+        }
         if (tail_skip <= 0) {
             const char* ts_env = std::getenv("STRATA_HY4_TAIL_SKIP");
             if (ts_env && ts_env[0] != '\0') {
@@ -2265,6 +2319,7 @@ public:
                 }
             }
         }
+        if (rs_on) rs_add(ml, ecnt, true);
         struct MissCand { int e; int cnt; const uint8_t* body; uint32_t bytes; };
         MissCand cands[128];
         int nc = 0, w_tot = 0;
@@ -2543,6 +2598,16 @@ public:
                 }
                 HCK(hipMemcpyAsync(h_idx, moe_idx, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
                 HCK(hipEventRecord(ev_hyb, st));
+            }
+            if (rs_on) {  // HY4_ROUTE_STATS: prefill routing counts
+                if (!need_idx_host) {
+                    HCK(hipMemcpyAsync(h_idx, moe_idx, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
+                    HCK(hipEventRecord(ev_hyb, st));
+                }
+                HCK(hipEventSynchronize(ev_hyb));
+                int pc[512] = {};
+                for (size_t q = 0; q < (size_t)T * 16; ++q) { const int e = h_idx[q]; if (e >= 0 && e < 512) ++pc[e]; }
+                rs_add(ml, pc, false);
             }
             { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
             peers_launch(il, T);
