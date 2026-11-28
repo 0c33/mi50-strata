@@ -249,7 +249,10 @@ inline bool gemv906b_on() {
     static const bool v = [] { const char* e = getenv("HY4_GEMV906B"); return e && e[0] == '1'; }();
     return v;
 }
-template <int FMT> constexpr bool gemv906b_fmt() { return FMT == FMT_S4 || FMT == FMT_S5 || FMT == FMT_S6 || FMT == FMT_S8; }
+// gemvlab3 (gfx906, back-to-back, M = 5/6/8): faster for S5 / S4 with K >= 1024 (o_proj -25 %, linear_gate -21 %, q_a -23 %, S4 8192x3072
+// -13 %, q_b -8 %), slower for S8 (latent -23..36 %) and K = 512 (kv_b +5 %): used only there.
+template <int FMT> constexpr bool gemv906b_fmt() { return FMT == FMT_S4 || FMT == FMT_S5; }
+inline bool gemv906b_use(int K) { return gemv906b_on() && K >= 1024; }
 #endif
 // HY4_GEMV906V=1 (HIP, 5 <= M <= 8, verify windows): keep the M activation vectors in registers and run 2 rows per 32-lane
 // group (the M <= 4 path) instead of re-reading LDS per row; 4 groups per block = 8 rows, KC = 1024. Same per-lane order.
@@ -273,7 +276,7 @@ inline void launch_gemv(hipStream_t s, const void* W, int N, int K, const __half
     hipLaunchKernelGGL((k_gemv<FMT, MT, RW, NW>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M);
 #else
     if constexpr (MT >= 2 && MT <= 8 && gemv906b_fmt<FMT>()) {
-        if (gemv906b_on() && M >= 2) {
+        if (gemv906b_use(K) && M >= 2) {
             constexpr int MTB = MT <= 2 ? 2 : MT <= 4 ? 4 : MT <= 6 ? 6 : 8;
             hipLaunchKernelGGL((k_gemv906b<FMT, MTB, 1024>), dim3((N + 7) / 8), dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
             return;
@@ -404,7 +407,7 @@ inline void multi_by_m(hipStream_t s, const LinMulti& d, const __half* X, int M)
         return;
     }
     if constexpr (gemv906b_fmt<FMT>()) {
-        if (gemv906b_on() && M >= 2 && M <= 8) {
+        if (gemv906b_use(d.K) && M >= 2 && M <= 8) {
             if (M <= 2) hipLaunchKernelGGL((k_gemv906b_multi<FMT, 2, 1024>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
             else if (M <= 4) hipLaunchKernelGGL((k_gemv906b_multi<FMT, 4, 1024>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
             else if (M <= 6) hipLaunchKernelGGL((k_gemv906b_multi<FMT, 6, 1024>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
