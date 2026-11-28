@@ -24,6 +24,10 @@
 namespace hy4 {
 
 constexpr int MOE_E = 512, MOE_TOPK = 16, MOE_D = 1536;
+namespace skd {
+// 1 = every expert of the model is S2..S4 (set by the runner; HY4_MOE_LEAN=0 forces the full kernels): decode and prefill expert kernels run lean variants
+inline int& moe_lean() { static int v = 0; return v; }
+}
 // HY4_MOE_WPE (compile time): minimum waves per SIMD for the decode expert kernels. gfx906 default allocation gives 108-252 VGPRs
 // (1-2 waves/SIMD), too few loads in flight to cover HBM latency. Register allocation only: same arithmetic, bit-identical.
 #ifndef HY4_MOE_WPE
@@ -599,7 +603,7 @@ __device__ __forceinline__ void gu_rdna2_body(rdna2::Rdna2Smem<BM, true>& sm, co
     }
 }
 
-template <int BM, int TM, int TN_GU>
+template <int BM, int TM, int TN_GU, bool L = false>
 __global__ void __launch_bounds__(256, 2) k_moe_gu_rdna2(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const __half* __restrict__ z,
                                                          const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
                                                          const int* __restrict__ active, const int* __restrict__ nact, __half* __restrict__ h2, int nlo, int nhi) {
@@ -612,14 +616,14 @@ __global__ void __launch_bounds__(256, 2) k_moe_gu_rdna2(const uint8_t* __restri
     const ExpertDev ed = ex[e];
     const uint8_t* body = sec4 + ed.body_off;
     switch (ed.gu_code) {
-        case FMT_S1_25: gu_rdna2_body<FMT_S1_25, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
-        case FMT_S1_5: gu_rdna2_body<FMT_S1_5, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
+        case FMT_S1_25: if constexpr (!L) gu_rdna2_body<FMT_S1_25, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
+        case FMT_S1_5: if constexpr (!L) gu_rdna2_body<FMT_S1_5, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
         case FMT_S2: gu_rdna2_body<FMT_S2, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
         case FMT_S3: gu_rdna2_body<FMT_S3, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
         case FMT_S4: gu_rdna2_body<FMT_S4, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
-        case FMT_S5: gu_rdna2_body<FMT_S5, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
-        case FMT_S6: gu_rdna2_body<FMT_S6, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
-        case FMT_S8: gu_rdna2_body<FMT_S8, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
+        case FMT_S5: if constexpr (!L) gu_rdna2_body<FMT_S5, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
+        case FMT_S6: if constexpr (!L) gu_rdna2_body<FMT_S6, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
+        case FMT_S8: if constexpr (!L) gu_rdna2_body<FMT_S8, BM, TM, TN_GU>(sm, body, blockIdx.x, blockIdx.y, n, off[e], pairs, z, h2); break;
         default: break;
     }
 }
@@ -659,7 +663,7 @@ __device__ __forceinline__ void dn_rdna2_body(rdna2::Rdna2Smem<BM, true>& sm, co
     }
 }
 
-template <int BM, int TM, int TN>
+template <int BM, int TM, int TN, bool L = false>
 __global__ void __launch_bounds__(256, 2) k_moe_dn_rdna2(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
                                                          const int* __restrict__ cnt, const int* __restrict__ off, const int* __restrict__ pairs,
                                                          const int* __restrict__ active, const int* __restrict__ nact, const __half* __restrict__ h2,
@@ -673,14 +677,14 @@ __global__ void __launch_bounds__(256, 2) k_moe_dn_rdna2(const uint8_t* __restri
     const ExpertDev ed = ex[e];
     const uint8_t* dnw = sec4 + ed.body_off + ed.dn_off;
     switch (ed.dn_code) {
-        case FMT_S1_25: dn_rdna2_body<FMT_S1_25, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
-        case FMT_S1_5: dn_rdna2_body<FMT_S1_5, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
+        case FMT_S1_25: if constexpr (!L) dn_rdna2_body<FMT_S1_25, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
+        case FMT_S1_5: if constexpr (!L) dn_rdna2_body<FMT_S1_5, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
         case FMT_S2: dn_rdna2_body<FMT_S2, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
         case FMT_S3: dn_rdna2_body<FMT_S3, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
         case FMT_S4: dn_rdna2_body<FMT_S4, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
-        case FMT_S5: dn_rdna2_body<FMT_S5, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
-        case FMT_S6: dn_rdna2_body<FMT_S6, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
-        case FMT_S8: dn_rdna2_body<FMT_S8, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
+        case FMT_S5: if constexpr (!L) dn_rdna2_body<FMT_S5, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
+        case FMT_S6: if constexpr (!L) dn_rdna2_body<FMT_S6, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
+        case FMT_S8: if constexpr (!L) dn_rdna2_body<FMT_S8, BM, TM, TN>(sm, dnw, blockIdx.x, blockIdx.y, n, off[e], pairs, h2, topk_w, y); break;
         default: break;
     }
 }
@@ -1480,20 +1484,25 @@ inline MoeWs moe_ws_split(void* ws, int P) {
 }
 
 #if !HY4_CUDA
-inline void launch_moe_rdna2(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const float* topk_w, int M, int eb, const MoeWs& w) {
+template <bool L>
+inline void launch_moe_rdna2_t(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const float* topk_w, int M, int eb, const MoeWs& w) {
     const int INF = 1 << 30;
     const dim3 b(256);
-    hipLaunchKernelGGL((k_moe_gu_rdna2<16, 2, 1>), dim3(MOE_D / 32, 1, eb), b, 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 0, 16);
-    hipLaunchKernelGGL((k_moe_dn_rdna2<16, 2, 2>), dim3(MOE_D / rdna2::R2_BN, 1, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y, 0, 16);
+    hipLaunchKernelGGL((k_moe_gu_rdna2<16, 2, 1, L>), dim3(MOE_D / 32, 1, eb), b, 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 0, 16);
+    hipLaunchKernelGGL((k_moe_dn_rdna2<16, 2, 2, L>), dim3(MOE_D / rdna2::R2_BN, 1, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y, 0, 16);
     if (M > 16) {
-        hipLaunchKernelGGL((k_moe_gu_rdna2<32, 4, 1>), dim3(MOE_D / 32, 1, eb), b, 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 16, 32);
-        hipLaunchKernelGGL((k_moe_dn_rdna2<32, 4, 2>), dim3(MOE_D / rdna2::R2_BN, 1, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y, 16, 32);
+        hipLaunchKernelGGL((k_moe_gu_rdna2<32, 4, 1, L>), dim3(MOE_D / 32, 1, eb), b, 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 16, 32);
+        hipLaunchKernelGGL((k_moe_dn_rdna2<32, 4, 2, L>), dim3(MOE_D / rdna2::R2_BN, 1, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y, 16, 32);
     }
     if (M > 32) {
         const int ty = (M + 63) / 64;
-        hipLaunchKernelGGL((k_moe_gu_rdna2<64, 4, 2>), dim3(MOE_D / 32, ty, eb), b, 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 32, INF);
-        hipLaunchKernelGGL((k_moe_dn_rdna2<64, 4, 4>), dim3(MOE_D / rdna2::R2_BN, ty, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y, 32, INF);
+        hipLaunchKernelGGL((k_moe_gu_rdna2<64, 4, 2, L>), dim3(MOE_D / 32, ty, eb), b, 0, s, sec4_base, experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, 32, INF);
+        hipLaunchKernelGGL((k_moe_dn_rdna2<64, 4, 4, L>), dim3(MOE_D / rdna2::R2_BN, ty, eb), b, 0, s, sec4_base, experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y, 32, INF);
     }
+}
+inline void launch_moe_rdna2(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const float* topk_w, int M, int eb, const MoeWs& w) {
+    if (moe_lean()) launch_moe_rdna2_t<true>(s, sec4_base, experts, z, topk_w, M, eb, w);
+    else launch_moe_rdna2_t<false>(s, sec4_base, experts, z, topk_w, M, eb, w);
 }
 #endif
 
@@ -1504,8 +1513,7 @@ inline void launch_moe_rdna2(hipStream_t s, const uint8_t* sec4_base, const Expe
 // tuning knob: for M <= moe_dec_max_m() the GEMV-style decode kernels run, above it the grouped WMMA kernels with the smallest token tile per expert
 namespace skd {
 inline int& moe_has_cpu() { static int v = 0; return v; }
-// 1 = every expert of the model is S2..S4 (set by the loader; HY4_MOE_LEAN=0 forces the full kernels): the decode kernels run their lean variants
-inline int& moe_lean() { static int v = 0; return v; }  // 1 = some experts are CPU-resident (ExpertDev.pad != 0): their y rows are zeroed
+  // 1 = some experts are CPU-resident (ExpertDev.pad != 0): their y rows are zeroed
 #if HY4_CUDA
 #define HY4_MOE_DEC_MAXM 8  // the MT = 16 decode kernels need 49 KB of static shared memory
 #else
