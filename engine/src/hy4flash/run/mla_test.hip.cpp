@@ -512,6 +512,8 @@ int main(int argc, char** argv) {
                 {"causal M=8 after 120 (no gate)", MLA_CAUSAL, 128, 120, 8, 0, false, 64},
                 {"list M=12 k=70 after 300", MLA_LIST, 312, 300, 12, 70, true, 64},
                 {"list M=3 k=300 (>256 tile)", MLA_LIST, 303, 300, 3, 300, true, 64},
+                {"list M=8 k=2048 after 3000", MLA_LIST, 3008, 3000, 8, 2048, true, 64},
+                {"list M=5 k=2048 after 2049", MLA_LIST, 2054, 2049, 5, 2048, true, 64},
             };
             for (auto& c : cs) fails += !run_case(W, c, rng(), TOL, simple);
         }
@@ -522,6 +524,9 @@ int main(int argc, char** argv) {
                 {"window M=16 after 1100 (ring)", MLA_WINDOW, 1116, 1100, 16, 0, true, 64},
                 {"window M=1 after 700", MLA_WINDOW, 701, 700, 1, 0, true, 64},
                 {"window M=40 at 100 (short)", MLA_WINDOW, 140, 100, 40, 0, true, 64},
+                {"window M=8 at 0 (first chunk)", MLA_WINDOW, 8, 0, 8, 0, true, 64},
+                {"window M=8 after 568 (ring wrap)", MLA_WINDOW, 576, 568, 8, 0, true, 64},
+                {"window M=5 after 3 (short)", MLA_WINDOW, 8, 3, 5, 0, true, 64},
             };
             for (auto& c : cs) fails += !run_case(W, c, rng(), TOL, simple);
         }
