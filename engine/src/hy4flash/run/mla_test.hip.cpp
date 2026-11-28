@@ -538,6 +538,8 @@ int main(int argc, char** argv) {
                 if (swa) {
                     Case c1{"real window M=16 after 700", MLA_WINDOW, 716, 700, 16, 0, true, 64};
                     Case c2{"real window M=1 after 900", MLA_WINDOW, 901, 900, 1, 0, true, 64};
+                    Case c5{"real window M=5 after 1200 (ring)", MLA_WINDOW, 1205, 1200, 5, 0, true, 64};
+                    if (!simple) fails += !run_case(W, c5, rng(), TOL, false);
                     fails += !run_case(W, c1, rng(), TOL, simple);
                     fails += !run_case(W, c2, rng(), TOL, simple);
                     if (!simple) fails += !run_case(W, c2, rng(), TOL, false, true);
@@ -545,6 +547,8 @@ int main(int argc, char** argv) {
                     Case c1{"real causal M=24 after 300", MLA_CAUSAL, 324, 300, 24, 0, true, 64};
                     Case c2{"real causal M=1 after 600", MLA_CAUSAL, 601, 600, 1, 0, true, 64};
                     Case c3{"real list M=6 k=200 after 500", MLA_LIST, 506, 500, 6, 200, true, 64};
+                    Case c4{"real list M=5 k=1000 after 1500", MLA_LIST, 1505, 1500, 5, 1000, true, 64};
+                    if (!simple) fails += !run_case(W, c4, rng(), TOL, false);
                     fails += !run_case(W, c1, rng(), TOL, simple);
                     fails += !run_case(W, c2, rng(), TOL, simple);
                     fails += !run_case(W, c3, rng(), TOL, simple);
@@ -566,6 +570,8 @@ int main(int argc, char** argv) {
             {32, 1, 32768, MLA_LIST, "decode list 2048 keys"},
             {32, 1, 131072, MLA_LIST, "decode list 2048 @128K"},
             {32, 8, 32768, MLA_LIST, "verify M=8 list 2048"},
+            {64, 5, 8192, MLA_WINDOW, "verify M=5 swa (window)"},
+            {32, 5, 32768, MLA_LIST, "verify M=5 list 2048"},
         };
         for (auto& p : decode) perf_case(p, true);
         PerfCfg pre[] = {

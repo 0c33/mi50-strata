@@ -778,6 +778,178 @@ __global__ void __launch_bounds__(256) k_attend_dec906(const __half* __restrict_
         }
     }
 }
+
+// ---- 3c. gfx906 multi-head decode / verify attention (HY4_ATTN906=2): 16 heads of one query row per 256-thread block ------------------------------------------------
+// k_attend_dec906 gives every (head, row) wave its own pass over the key tiles: the shared MLA rows (576 halves) are read from L1/L2 once per head
+// (rocprofv3: ~245 us per 5-row SWA call, ~350 MB of cache traffic). Here one block stages 32 keys in LDS once for 16 heads: QK as 4 heads x 4 keys
+// register tiles over 72-dim chunks (v_dot2, 3 xor steps), a 16-lane online softmax per head, then O[16][512] += P[16][32] V[32][512] with 2 columns x
+// 16 heads per thread (fp32 FMA). The next 32 keys are loaded into registers while the current ones are used. Same masking, sinks, scale, online
+// softmax and split partial layout as k_attend_dec906 (k_combine unchanged); fp32 accumulation, different order. WINDOW and LIST modes.
+constexpr int MQ_KT = 32, MQ_PITCH = MLA_ROW + 8;
+__global__ void __launch_bounds__(256) k_attend_mq906(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks,
+                                                      __half* __restrict__ out, float* __restrict__ part, MlaAttnArgs a, int S, int tps) {
+    const int hq = blockIdx.x, sp = blockIdx.y, t = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int NH = a.NH, RT = NH / 16, h0 = hq * 16;
+    __shared__ __align__(16) _Float16 sQ[16 * MQ_PITCH];
+    __shared__ __align__(16) _Float16 sK[MQ_KT * MQ_PITCH];
+    __shared__ __align__(16) float sPt[MQ_KT][16];
+    __shared__ float sCorr[16];
+    __shared__ float sML[16][2];
+    for (int i = tid; i < 16 * (MLA_ROW / 8); i += 256) {
+        const int hh = i / (MLA_ROW / 8), c = i - hh * (MLA_ROW / 8);
+        *reinterpret_cast<uint4*>(&sQ[hh * MQ_PITCH + c * 8]) = reinterpret_cast<const uint4*>(qa + ((size_t)t * NH + h0 + hh) * MLA_ROW)[c];
+    }
+    const int p0_use = a.p0_dev ? *a.p0_dev : a.p0;
+    const int pos = mla_query_pos(a, t, p0_use);
+    const int mode = a.mode;
+    int lo = 0, lo_al = 0, nk;
+    if (mode == MLA_WINDOW) {
+        lo = max(0, pos - a.window + 1);
+        lo_al = lo & ~15;
+        nk = pos - lo_al + 1;
+    } else nk = a.nkeys[t];
+    const int ntiles = (nk + FBK - 1) / FBK;
+    const int tb = sp * tps, te = min(ntiles, tb + tps);
+    const int32_t* klist = a.keys + (size_t)t * a.kmax;
+    const _Float16* rows = reinterpret_cast<const _Float16*>(cache);
+    const int hs = tid >> 4, js = (tid & 15) * 2;            // softmax: head hs, keys js, js + 1
+    const int dc = tid & 7, kq = (tid >> 3) & 7, hq4 = tid >> 6;  // QK: dim chunk (72), key quad, head quad
+    float mrun = sp == 0 ? sinks[h0 + hs] : NEG;
+    float lrun = sp == 0 ? 1.0f : 0.0f;
+    float o[16][2];
+#pragma unroll
+    for (int h = 0; h < 16; ++h) { o[h][0] = 0.f; o[h][1] = 0.f; }
+    auto key_ok = [&](int ie) -> bool { return ie < nk && (mode != MLA_WINDOW || lo_al + ie >= lo); };
+    auto load_sub = [&](int stn, uint4 (&pre)[9]) {
+        const int bn = stn * MQ_KT;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int i = tid + k * 256, j = i / (MLA_ROW / 8), c = i - j * (MLA_ROW / 8);
+            const int ie = bn + j;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (key_ok(ie)) {
+                const int sl = mla_tree_slot(a, t, mode == MLA_WINDOW ? lo_al + ie : klist[ie]);
+                v = reinterpret_cast<const uint4*>(rows + (size_t)sl * MLA_ROW)[c];
+            }
+            pre[k] = v;
+        }
+    };
+    const int st0 = tb * (FBK / MQ_KT), st1 = min(te * (FBK / MQ_KT), (nk + MQ_KT - 1) / MQ_KT);
+    uint4 pre[9];
+    if (st0 < st1) load_sub(st0, pre);
+    __syncthreads();
+    for (int st = st0; st < st1; ++st) {
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int i = tid + k * 256, j = i / (MLA_ROW / 8), c = i - j * (MLA_ROW / 8);
+            *reinterpret_cast<uint4*>(&sK[j * MQ_PITCH + c * 8]) = pre[k];
+        }
+        __syncthreads();
+        if (st + 1 < st1) load_sub(st + 1, pre);
+        // QK: 4 heads x 4 keys over dims [72 dc, 72 dc + 72)
+        float acc[4][4];
+#pragma unroll
+        for (int hi = 0; hi < 4; ++hi)
+#pragma unroll
+            for (int ki = 0; ki < 4; ++ki) acc[hi][ki] = 0.f;
+#pragma unroll
+        for (int u = 0; u < 9; ++u) {
+            uint4 qv[4], kv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qv[i] = *reinterpret_cast<const uint4*>(&sQ[(hq4 * 4 + i) * MQ_PITCH + dc * 72 + u * 8]);
+                kv[i] = *reinterpret_cast<const uint4*>(&sK[(kq * 4 + i) * MQ_PITCH + dc * 72 + u * 8]);
+            }
+#pragma unroll
+            for (int hi = 0; hi < 4; ++hi)
+#pragma unroll
+                for (int ki = 0; ki < 4; ++ki) {
+                    float x = acc[hi][ki];
+                    x = h2_dot_f32(qv[hi].x, kv[ki].x, x);
+                    x = h2_dot_f32(qv[hi].y, kv[ki].y, x);
+                    x = h2_dot_f32(qv[hi].z, kv[ki].z, x);
+                    x = h2_dot_f32(qv[hi].w, kv[ki].w, x);
+                    acc[hi][ki] = x;
+                }
+        }
+#pragma unroll
+        for (int hi = 0; hi < 4; ++hi)
+#pragma unroll
+            for (int ki = 0; ki < 4; ++ki) {
+                float x = acc[hi][ki];
+                x += __shfl_xor(x, 1);
+                x += __shfl_xor(x, 2);
+                x += __shfl_xor(x, 4);
+                acc[hi][ki] = x;
+            }
+        const int base = st * MQ_KT;
+        if (dc == 0) {
+#pragma unroll
+            for (int hi = 0; hi < 4; ++hi)
+#pragma unroll
+                for (int ki = 0; ki < 4; ++ki) {
+                    const int j = kq * 4 + ki;
+                    sPt[j][hq4 * 4 + hi] = key_ok(base + j) ? acc[hi][ki] * a.scale : NEG;
+                }
+        }
+        __syncthreads();
+        // online softmax for head hs over this sub-tile
+        const bool v0 = key_ok(base + js), v1 = key_ok(base + js + 1);
+        const float s0 = sPt[js][hs], s1 = sPt[js + 1][hs];
+        float mx = fmaxf(s0, s1);
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) mx = fmaxf(mx, __shfl_xor(mx, off));
+        const float nm = fmaxf(mrun, mx);
+        const float corr = expf(mrun - nm);
+        const float p0 = v0 ? expf(s0 - nm) : 0.f, p1 = v1 ? expf(s1 - nm) : 0.f;
+        float ps = p0 + p1;
+#pragma unroll
+        for (int off = 1; off < 16; off <<= 1) ps += __shfl_xor(ps, off);
+        lrun = lrun * corr + ps;
+        mrun = nm;
+        __syncthreads();
+        sPt[js][hs] = p0;
+        sPt[js + 1][hs] = p1;
+        if ((tid & 15) == 0) sCorr[hs] = corr;
+        __syncthreads();
+        // PV: columns 2 tid, 2 tid + 1 of all 16 heads
+#pragma unroll
+        for (int h = 0; h < 16; ++h) { const float cr = sCorr[h]; o[h][0] *= cr; o[h][1] *= cr; }
+        for (int j = 0; j < MQ_KT; ++j) {
+            const __half2 vh = *reinterpret_cast<const __half2*>(&sK[j * MQ_PITCH + 2 * tid]);
+            const float x0 = __low2float(vh), x1 = __high2float(vh);
+            const float4* pr = reinterpret_cast<const float4*>(&sPt[j][0]);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 pq = pr[q];
+                o[4 * q + 0][0] += pq.x * x0; o[4 * q + 0][1] += pq.x * x1;
+                o[4 * q + 1][0] += pq.y * x0; o[4 * q + 1][1] += pq.y * x1;
+                o[4 * q + 2][0] += pq.z * x0; o[4 * q + 2][1] += pq.z * x1;
+                o[4 * q + 3][0] += pq.w * x0; o[4 * q + 3][1] += pq.w * x1;
+            }
+        }
+        __syncthreads();
+    }
+    if ((tid & 15) == 0) { sML[hs][0] = mrun; sML[hs][1] = lrun; }
+    __syncthreads();
+    if (S == 1) {
+#pragma unroll
+        for (int h = 0; h < 16; ++h) {
+            const float il = 1.0f / sML[h][1];
+            *reinterpret_cast<__half2*>(out + ((size_t)t * NH + h0 + h) * MLA_KV_LORA + 2 * tid) = __floats2half2_rn(o[h][0] * il, o[h][1] * il);
+        }
+    } else {
+        const size_t blk = ((size_t)t * RT + hq) * S + sp;
+        float* po = part + blk * (16 * MLA_KV_LORA + 32);
+#pragma unroll
+        for (int h = 0; h < 16; ++h) *reinterpret_cast<float2*>(po + (size_t)h * MLA_KV_LORA + 2 * tid) = make_float2(o[h][0], o[h][1]);
+        if (tid < 16) {
+            po[16 * MLA_KV_LORA + tid * 2] = sML[tid][0];
+            po[16 * MLA_KV_LORA + tid * 2 + 1] = sML[tid][1];
+        }
+    }
+}
 #endif  // !HY4_CUDA
 
 #if HY4_MMA && !HY4_CUDA
@@ -2356,8 +2528,13 @@ void mla_attend(hipStream_t s, const __half* qa, const __half* cache, const floa
         hipLaunchKernelGGL(k_attend_simple_q8, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
         return;
     }
-    static const bool attn906 = [] { const char* e = getenv("HY4_ATTN906"); return e && e[0] == '1'; }();
-    if (attn906 && a.M <= 8 && a.mode == MLA_WINDOW && (!HY4_MMA || hy4_is_rdna2())) {
+    static const int attn906 = [] { const char* e = getenv("HY4_ATTN906"); return e ? atoi(e) : 0; }();
+    if (attn906 == 2 && a.M <= 8 && (a.mode == MLA_WINDOW || a.mode == MLA_LIST) && (!HY4_MMA || hy4_is_rdna2())) {
+        hipLaunchKernelGGL(k_attend_mq906, dim3(a.NH / 16, S, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
+        return;
+    }
+    if (attn906 >= 1 && a.M <= 8 && a.mode == MLA_WINDOW && (!HY4_MMA || hy4_is_rdna2())) {
         hipLaunchKernelGGL(k_attend_dec906, dim3(a.NH / 4, S, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
         if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
         return;
