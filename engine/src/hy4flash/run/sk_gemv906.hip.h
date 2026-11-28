@@ -214,5 +214,79 @@ __global__ void __launch_bounds__(NW * 32) k_gemv906b_m1(const uint8_t* __restri
     if (lane == 0 && row < N) Y[row] = acc;
 }
 
+
+// M = 2..8 (verify windows): the x tile of MT rows in LDS by chunks of KC (a barrier pair per chunk, as gemv_body), weights through buffer loads with
+// a ring one chunk deep (consume, then refill: the loads run across the chunk barriers), one decode per super-block shared by all rows. Per (row,
+// token) the same order as gemv_body<FMT, MT, 1, 8>: per super-block p = dot2 chain, acc += eff * p; then the same xor tree. Bit-identical.
+template <int FMT, int MT, int NW, int KC>
+__device__ __forceinline__ void gemv906b_body(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X, float* __restrict__ Y, int M, int bidx) {
+    constexpr int SB = sk_sb_bytes(FMT);
+    constexpr int NS = KC / 256;
+    __shared__ uint4 xs[MT * KC / 8];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = bidx * NW + wave;
+    const int nsb = K >> 8;
+    const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void*)W, (short)0, (int)((size_t)N * nsb * SB), 0x00027000);
+    const int row_off = (row < N ? row : N - 1) * nsb * SB;
+    const Off906<FMT> o(lane);
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
+    Raw906<FMT> ring[NS];
+#pragma unroll
+    for (int j = 0; j < NS; ++j) ring[j] = rawb<FMT>(rs, row_off, o, (j < nsb ? j : nsb - 1) * SB);
+    for (int k0 = 0, sb0 = 0; k0 < K; k0 += KC, sb0 += NS) {
+        const int kc = (K - k0) < KC ? (K - k0) : KC;
+        const int n8 = kc >> 3;
+        for (int i = threadIdx.x; i < MT * n8; i += NW * 32) {
+            const int mm = i / n8, c = i - mm * n8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (mm < M) v = *(const uint4*)(X + (size_t)mm * K + k0 + c * 8);
+            xs[mm * (KC / 8) + c] = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < NS; ++j) {
+            const int sg = sb0 + j;
+            if (sg < nsb) {
+                const float D = h2f_bits((uint16_t)ring[j].d);
+                const float eff = D * ((float)ring[j].ub * (1.0f / 255.0f));
+                uint32_t wp[4];
+                w906b<FMT>(ring[j].a, ring[j].b, wp);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const uint4 xv = xs[m * (KC / 8) + j * 32 + lane];
+                    float p = dot2f(wp[0], xv.x, 0.f);
+                    p = dot2f(wp[1], xv.y, p);
+                    p = dot2f(wp[2], xv.z, p);
+                    p = dot2f(wp[3], xv.w, p);
+                    acc[m] += eff * p;
+                }
+                if (sg + NS < nsb) ring[j] = rawb<FMT>(rs, row_off, o, (sg + NS) * SB);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float v = acc[m];
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off);
+        if (lane == 0 && m < M && row < N) Y[(size_t)m * N + row] = v;
+    }
+}
+
+template <int FMT, int MT, int KC>
+__global__ void __launch_bounds__(256) k_gemv906b(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X, float* __restrict__ Y, int M) {
+    gemv906b_body<FMT, MT, 8, KC>(W, N, K, X, Y, M, blockIdx.x);
+}
+template <int FMT, int MT, int KC>
+__global__ void __launch_bounds__(256) k_gemv906b_multi(const LinJob* __restrict__ jobs, int njobs, int K, const __half* __restrict__ X, int M) {
+    int j = 0;
+    while (j + 1 < njobs && (int)blockIdx.x >= jobs[j + 1].blk0) ++j;
+    const LinJob jb = jobs[j];
+    gemv906b_body<FMT, MT, 8, KC>(jb.W, jb.N, K, X, jb.Y, M, (int)blockIdx.x - jb.blk0);
+}
+
 }  // namespace skd
 }  // namespace hy4

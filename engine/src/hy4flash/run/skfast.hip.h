@@ -237,6 +237,20 @@ inline int& gemv906_mode() {
     static int v = getenv("HY4_GEMV906") ? atoi(getenv("HY4_GEMV906")) : 0;
     return v;
 }
+#if !HY4_CUDA
+}  // namespace skd
+}  // namespace hy4
+#include "sk_gemv906.hip.h"
+namespace hy4 {
+namespace skd {
+// HY4_GEMV906B=1 (HIP, 2 <= M <= 8, trunk formats S4 / S5 / S6 / S8): k_gemv906b (buffer loads, 512-based fp16 patterns, one decode per
+// super-block, chunk-deep weight prefetch); bit-identical to the k_gemv / k_gemv_multi paths it replaces.
+inline bool gemv906b_on() {
+    static const bool v = [] { const char* e = getenv("HY4_GEMV906B"); return e && e[0] == '1'; }();
+    return v;
+}
+template <int FMT> constexpr bool gemv906b_fmt() { return FMT == FMT_S4 || FMT == FMT_S5 || FMT == FMT_S6 || FMT == FMT_S8; }
+#endif
 // HY4_GEMV906V=1 (HIP, 5 <= M <= 8, verify windows): keep the M activation vectors in registers and run 2 rows per 32-lane
 // group (the M <= 4 path) instead of re-reading LDS per row; 4 groups per block = 8 rows, KC = 1024. Same per-lane order.
 inline bool gemv906v_on() {
@@ -258,6 +272,13 @@ inline void launch_gemv(hipStream_t s, const void* W, int N, int K, const __half
     dim3 grid((N + NW * RW - 1) / (NW * RW)), block(NW * 32);
     hipLaunchKernelGGL((k_gemv<FMT, MT, RW, NW>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M);
 #else
+    if constexpr (MT >= 2 && MT <= 8 && gemv906b_fmt<FMT>()) {
+        if (gemv906b_on() && M >= 2) {
+            constexpr int MTB = MT <= 2 ? 2 : MT <= 4 ? 4 : MT <= 6 ? 6 : 8;
+            hipLaunchKernelGGL((k_gemv906b<FMT, MTB, 1024>), dim3((N + 7) / 8), dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
+            return;
+        }
+    }
     if constexpr (MT >= 5 && MT <= 8) {
         if (gemv906v_on()) { hipLaunchKernelGGL((k_gemv<FMT, MT, 2, 4, 1024, true>), dim3((N + 7) / 8), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M); return; }
     }
@@ -381,6 +402,15 @@ inline void multi_by_m(hipStream_t s, const LinMulti& d, const __half* X, int M)
         if (M <= 1) hipLaunchKernelGGL((k_gemv_multi<FMT, 1, 1, 8, 4096>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
         else hipLaunchKernelGGL((k_gemv_multi<FMT, 2, 1, 8, 4096>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
         return;
+    }
+    if constexpr (gemv906b_fmt<FMT>()) {
+        if (gemv906b_on() && M >= 2 && M <= 8) {
+            if (M <= 2) hipLaunchKernelGGL((k_gemv906b_multi<FMT, 2, 1024>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
+            else if (M <= 4) hipLaunchKernelGGL((k_gemv906b_multi<FMT, 4, 1024>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
+            else if (M <= 6) hipLaunchKernelGGL((k_gemv906b_multi<FMT, 6, 1024>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
+            else hipLaunchKernelGGL((k_gemv906b_multi<FMT, 8, 1024>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
+            return;
+        }
     }
     if (M <= 1) hipLaunchKernelGGL((k_gemv_multi<FMT, 1, 2, 8>), dim3(d.total_blocks), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, X, M);
     else if (M <= 2) hipLaunchKernelGGL((k_gemv_multi<FMT, 2, 2, 8>), dim3(d.total_blocks), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, X, M);

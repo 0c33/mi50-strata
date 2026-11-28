@@ -484,7 +484,9 @@ public:
         return v;
     }
     bool async_hyb_ok(int T) const {
-        return async_hyb_env() && T == 1 && hyb && !has_cold && dec_pcie_share == 0.0 && vcache_nslots <= 1 && tail_skip <= 0 &&
+        // T <= 8: verify windows too (hyb_cpu_layer, h_use_async and the pack buffers handle up to 8 rows); there the CPU experts outlast the
+        // GPU's own MoE work, so the saved host round trips (routing copy sync, upload, queue drain) are on the critical path.
+        return async_hyb_env() && T >= 1 && T <= 8 && hyb && !has_cold && dec_pcie_share == 0.0 && vcache_nslots <= 1 && tail_skip <= 0 &&
                !dump && !prof2 && !cuda_graph_on && d_hyb_pack && h_hyb_pack;
     }
     void hyb_async_start() {
