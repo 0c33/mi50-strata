@@ -117,7 +117,7 @@ __device__ __forceinline__ void decode_w8(const uint8_t* pl, int u, uint32_t (&w
     }
 }
 
-template <int FMT, int MT, int RW, int NW = 8, int KCO = 0>
+template <int FMT, int MT, int RW, int NW = 8, int KCO = 0, bool REG = false>
 __device__ __forceinline__ void gemv_body(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X, float* __restrict__ Y, int M, int bidx) {
 #if HY4_CUDA
     // Tight LDS budget for small MT (8 KB at MT=1 vs 32 KB -> 4x higher SM occupancy on 128-188 SM Ada/Blackwell GPUs!)
@@ -154,7 +154,7 @@ __device__ __forceinline__ void gemv_body(const uint8_t* __restrict__ W, int N, 
         }
         __syncthreads();
         const int sb0 = k0 >> 8, nsbc = kc >> 8;
-        if constexpr (MT <= 4) {
+        if constexpr (MT <= 4 || REG) {
 #pragma unroll 2
             for (int s = 0; s < nsbc; ++s) {
                 uint4 xv[MT];
@@ -209,9 +209,9 @@ __device__ __forceinline__ void gemv_body(const uint8_t* __restrict__ W, int N, 
         }
 }
 
-template <int FMT, int MT, int RW, int NW = 8, int KCO = 0>
+template <int FMT, int MT, int RW, int NW = 8, int KCO = 0, bool REG = false>
 __global__ void __launch_bounds__(NW * 32) k_gemv(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X, float* __restrict__ Y, int M) {
-    gemv_body<FMT, MT, RW, NW, KCO>(W, N, K, X, Y, M, blockIdx.x);
+    gemv_body<FMT, MT, RW, NW, KCO, REG>(W, N, K, X, Y, M, blockIdx.x);
 }
 
 // several independent GEMVs on the same activations in ONE launch (q_a + kv_a + linear_gate, shared + latent, ...): jobs live in a device array
@@ -222,12 +222,12 @@ struct LinJob {
     int blk0;  // first block of this job in the combined grid
 };
 
-template <int FMT, int MT, int RW, int NW = 8, int KCO = 0>
+template <int FMT, int MT, int RW, int NW = 8, int KCO = 0, bool REG = false>
 __global__ void __launch_bounds__(NW * 32) k_gemv_multi(const LinJob* __restrict__ jobs, int njobs, int K, const __half* __restrict__ X, int M) {
     int j = 0;
     while (j + 1 < njobs && (int)blockIdx.x >= jobs[j + 1].blk0) ++j;
     const LinJob jb = jobs[j];
-    gemv_body<FMT, MT, RW, NW, KCO>(jb.W, jb.N, K, X, jb.Y, M, (int)blockIdx.x - jb.blk0);
+    gemv_body<FMT, MT, RW, NW, KCO, REG>(jb.W, jb.N, K, X, jb.Y, M, (int)blockIdx.x - jb.blk0);
 }
 
 // HY4_GEMV906 (HIP decode/verify GEMV layout for M <= 2): 0 = 16 rows per 256-thread block with a 32 KB activation
@@ -235,6 +235,12 @@ __global__ void __launch_bounds__(NW * 32) k_gemv_multi(const LinJob* __restrict
 // with an 8 KB tile. Each lane keeps its super-block order and the cross-lane reduction is unchanged: bit-identical Y.
 inline int& gemv906_mode() {
     static int v = getenv("HY4_GEMV906") ? atoi(getenv("HY4_GEMV906")) : 0;
+    return v;
+}
+// HY4_GEMV906V=1 (HIP, 5 <= M <= 8, verify windows): keep the M activation vectors in registers and run 2 rows per 32-lane
+// group (the M <= 4 path) instead of re-reading LDS per row; 4 groups per block = 8 rows, KC = 1024. Same per-lane order.
+inline bool gemv906v_on() {
+    static const bool v = [] { const char* e = getenv("HY4_GEMV906V"); return e && e[0] == '1'; }();
     return v;
 }
 
@@ -252,6 +258,9 @@ inline void launch_gemv(hipStream_t s, const void* W, int N, int K, const __half
     dim3 grid((N + NW * RW - 1) / (NW * RW)), block(NW * 32);
     hipLaunchKernelGGL((k_gemv<FMT, MT, RW, NW>), grid, block, 0, s, (const uint8_t*)W, N, K, X, Y, M);
 #else
+    if constexpr (MT >= 5 && MT <= 8) {
+        if (gemv906v_on()) { hipLaunchKernelGGL((k_gemv<FMT, MT, 2, 4, 1024, true>), dim3((N + 7) / 8), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M); return; }
+    }
     if constexpr (MT <= 2) {
         const int gm = gemv906_mode();
         if (gm == 1) { hipLaunchKernelGGL((k_gemv<FMT, MT, 1, 4, 4096>), dim3((N + 3) / 4), dim3(128), 0, s, (const uint8_t*)W, N, K, X, Y, M); return; }
@@ -376,6 +385,8 @@ inline void multi_by_m(hipStream_t s, const LinMulti& d, const __half* X, int M)
     if (M <= 1) hipLaunchKernelGGL((k_gemv_multi<FMT, 1, 2, 8>), dim3(d.total_blocks), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, X, M);
     else if (M <= 2) hipLaunchKernelGGL((k_gemv_multi<FMT, 2, 2, 8>), dim3(d.total_blocks), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, X, M);
     else if (M <= 4) hipLaunchKernelGGL((k_gemv_multi<FMT, 4, 2, 8>), dim3(d.total_blocks), dim3(256), 0, s, d.d_jobs, d.njobs, d.K, X, M);
+    else if (M <= 6 && gemv906v_on()) hipLaunchKernelGGL((k_gemv_multi<FMT, 6, 2, 4, 1024, true>), dim3(d.total_blocks1), dim3(128), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
+    else if (M <= 8 && gemv906v_on()) hipLaunchKernelGGL((k_gemv_multi<FMT, 8, 2, 4, 1024, true>), dim3(d.total_blocks1), dim3(128), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
     else if (M <= 6) hipLaunchKernelGGL((k_gemv_multi<FMT, 6, 1, 8>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
     else if (M <= 8) hipLaunchKernelGGL((k_gemv_multi<FMT, 8, 1, 8>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
     else hipLaunchKernelGGL((k_gemv_multi<FMT, 16, 1, 8>), dim3(d.total_blocks1), dim3(256), 0, s, d.d_jobs1, d.njobs, d.K, X, M);
