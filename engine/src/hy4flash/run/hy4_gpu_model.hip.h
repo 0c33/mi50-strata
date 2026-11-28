@@ -892,11 +892,15 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         fprintf(stderr, "[load] host experts %.1f GB exceed safe RAM budget %.1f GB (avail %.1f / %.1f GiB); auto-enabling 4-tier CPU + SSD cold-expert streaming\n",
                 est_host_need / 1e9, ram_budget_gb, avail_gb, lim_gb);
     }
+    // An explicit HY4_VCACHE_FRAC must also work on multi-GPU: the adaptive vcache belongs to
+    // the primary device (peer cards keep their own static tier-4 arenas), so enabling it does
+    // not change peer routing.  Default behaviour (1 GPU on, multi-GPU off) is unchanged.
+    const bool vcache_forced = getenv("HY4_VCACHE_FRAC") != nullptr;
     double dyn_frac = (ng == 1) ? 1.0 : 0.0;
-    if (ng == 1) {
-        if (getenv("HY4_VCACHE_FRAC")) {
-            dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
-        } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
+    if (vcache_forced) {
+        dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
+    } else if (ng == 1) {
+        if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
             const uint64_t overflow = all_al_bytes - ram_budget_bytes;
             const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
             dyn_frac = std::max(0.25, 1.0 - static_share);
@@ -912,7 +916,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     size_t static_budget = vram_budget;
     int dyn_slots = 0;
     size_t dyn_bytes = 0;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
+    if ((vcache_forced || ng == 1) && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
         size_t want_dyn = (size_t)((double)vram_budget * dyn_frac);
         dyn_slots = (int)(want_dyn / max_body_sz);
         dyn_bytes = (size_t)dyn_slots * max_body_sz;
