@@ -663,6 +663,122 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
         }
     }
 }
+
+// ---- 3b. gfx906 single-query decode attention (HY4_ATTN906=1) ----------------------------------------------------------------------------------
+// k_attend_rdna2 runs 16 heads per 128-thread block (148 VGPRs, 30 KB LDS, 9+8 load/sync rounds per 64-key tile): a decode token's
+// SWA layer launches 4 x 4 = 16 blocks on 60 gfx906 CUs (rocprofv3: ~218 us per call for 512 keys). Here a 256-thread block = 4 wave64s
+// = 4 heads (one wave per head) over the same key tiles of one split: Q.K with one key per lane (v_dot2 over the 576-dim cache row,
+// q from LDS by broadcast), P.V with 8 latent columns per lane, ~8 fp32 accumulators per lane, 4x the blocks. Same masking, sinks,
+// scale, online softmax and partial layout (k_combine unchanged); the summation order differs (fp32 accumulation either way).
+__global__ void __launch_bounds__(256) k_attend_dec906(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks,
+                                                       __half* __restrict__ out, float* __restrict__ part, MlaAttnArgs a, int S, int tps) {
+    const int hq = blockIdx.x, sp = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 63, w = tid >> 6;
+    const int NH = a.NH, RT = NH / 16;
+    const int h = hq * 4 + w, rt = h >> 4, hl = h & 15;
+    __shared__ __align__(16) _Float16 sQ[4 * MLA_ROW];
+    __shared__ float sP[4][64];
+    {
+        const uint4* src = reinterpret_cast<const uint4*>(qa + (size_t)(hq * 4) * MLA_ROW);
+        uint4* dst = reinterpret_cast<uint4*>(sQ);
+        for (int i = tid; i < 4 * MLA_ROW / 8; i += 256) dst[i] = src[i];
+    }
+    const int p0_use = a.p0_dev ? *a.p0_dev : a.p0;
+    const int pos = mla_query_pos(a, 0, p0_use);
+    const int mode = a.mode;
+    int lo = 0, lo_al = 0, nk;
+    if (mode == MLA_CAUSAL) nk = pos + 1;
+    else if (mode == MLA_WINDOW) {
+        lo = max(0, pos - a.window + 1);
+        lo_al = lo & ~15;
+        nk = pos - lo_al + 1;
+    } else nk = a.nkeys[0];
+    const int ntiles = (nk + FBK - 1) / FBK;
+    const int tps_use = (mode == MLA_CAUSAL && (a.p0_dev || a.M <= 16)) ? (ntiles + S - 1) / S : tps;
+    const int tb = sp * tps_use, te = min(ntiles, tb + tps_use);
+    const int32_t* klist = a.keys;
+    const _Float16* rows = reinterpret_cast<const _Float16*>(cache);
+    float mrun = sp == 0 ? sinks[h] : NEG;
+    float lrun = sp == 0 ? 1.0f : 0.0f;
+    float o[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) o[e] = 0.f;
+    __syncthreads();
+    const uint32_t* q32 = reinterpret_cast<const uint32_t*>(&sQ[w * MLA_ROW]);
+    for (int tile = tb; tile < te; ++tile) {
+        const int ie = tile * FBK + lane;
+        bool v = ie < nk;
+        int sl = 0;
+        if (ie < nk) sl = mla_tree_slot(a, 0, mode == MLA_CAUSAL ? ie : (mode == MLA_WINDOW ? lo_al + ie : klist[ie]));
+        if (mode == MLA_WINDOW) v = v && (lo_al + ie >= lo);
+        float sc = NEG;
+        if (v) {
+            const uint4* kr = reinterpret_cast<const uint4*>(rows + (size_t)sl * MLA_ROW);
+            float acc = 0.f;
+#pragma unroll 8
+            for (int c = 0; c < MLA_ROW / 8; ++c) {
+                const uint4 kv = kr[c];
+                acc = h2_dot_f32(q32[c * 4 + 0], kv.x, acc);
+                acc = h2_dot_f32(q32[c * 4 + 1], kv.y, acc);
+                acc = h2_dot_f32(q32[c * 4 + 2], kv.z, acc);
+                acc = h2_dot_f32(q32[c * 4 + 3], kv.w, acc);
+            }
+            sc = acc * a.scale;
+        }
+        float mx = sc;
+#pragma unroll
+        for (int off = 32; off >= 1; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 64));
+        const float nm = fmaxf(mrun, mx);
+        const float corr = expf(mrun - nm);
+        const float p = v ? expf(sc - nm) : 0.f;
+        float ps = p;
+#pragma unroll
+        for (int off = 32; off >= 1; off >>= 1) ps += __shfl_xor(ps, off, 64);
+        lrun = lrun * corr + ps;
+        mrun = nm;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) o[e] *= corr;
+        sP[w][lane] = p;
+        __syncthreads();
+        const int nkt = min(FBK, nk - tile * FBK);
+        for (int k0 = 0; k0 < nkt; k0 += 4) {
+            // 4 independent row loads in flight before they are used
+            uint4 vv[4];
+            float pk[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k = k0 + j;
+                const int slk = __shfl(sl, k < nkt ? k : 0, 64);
+                pk[j] = (k < nkt) ? sP[w][k] : 0.f;
+                vv[j] = pk[j] != 0.f ? *reinterpret_cast<const uint4*>(rows + (size_t)slk * MLA_ROW + lane * 8) : make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const _Float16* hv = reinterpret_cast<const _Float16*>(&vv[j]);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) o[e] += pk[j] * (float)hv[e];
+            }
+        }
+        __syncthreads();
+    }
+    if (S == 1) {
+        const float il = 1.0f / lrun;
+        __half* dst = out + (size_t)h * MLA_KV_LORA + lane * 8;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) dst[e] = __float2half(o[e] * il);
+    } else {
+        const size_t blk = (size_t)rt * S + sp;
+        float* po = part + blk * (16 * MLA_KV_LORA + 32);
+        float* dst = po + (size_t)hl * MLA_KV_LORA + lane * 8;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) dst[e] = o[e];
+        if (lane == 0) {
+            po[16 * MLA_KV_LORA + hl * 2] = mrun;
+            po[16 * MLA_KV_LORA + hl * 2 + 1] = lrun;
+        }
+    }
+    (void)RT;
+}
 #endif  // !HY4_CUDA
 
 #if HY4_MMA && !HY4_CUDA
@@ -2239,6 +2355,12 @@ void mla_attend(hipStream_t s, const __half* qa, const __half* cache, const floa
 #else
     if (a.kv_q8) {
         hipLaunchKernelGGL(k_attend_simple_q8, dim3(a.NH, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, a);
+        return;
+    }
+    static const bool attn906 = [] { const char* e = getenv("HY4_ATTN906"); return e && e[0] == '1'; }();
+    if (attn906 && a.M == 1 && a.mode == MLA_WINDOW && (!HY4_MMA || hy4_is_rdna2())) {
+        hipLaunchKernelGGL(k_attend_dec906, dim3(a.NH / 4, S, 1), dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
         return;
     }
     if (!HY4_MMA || hy4_is_rdna2()) {
