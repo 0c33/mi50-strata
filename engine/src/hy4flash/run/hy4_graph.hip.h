@@ -472,6 +472,13 @@ public:
     std::thread hyb_thr;
     std::atomic<bool> hyb_stop{false};
     uint8_t h_use_async[8 * 16] = {};
+    // HY4_ROUTER906=1: one fused router launch per decode token (k_router_fused906); its last-block ticket
+    unsigned int* d_router_ticket = nullptr;
+    bool router_fused_now = false;
+    static bool router906_on() {
+        static const bool v = [] { const char* e = getenv("HY4_ROUTER906"); return e && e[0] == '1'; }();
+        return v;
+    }
     static bool async_hyb_env() {
         static const bool v = [] { const char* e = getenv("HY4_ASYNC_HYB"); return e && e[0] == '1'; }();
         return v;
@@ -2968,7 +2975,13 @@ public:
             {
                 PS _q(this, "router_gemv");
                 const float* rw = (const float*)tw(pm + ".gate.weight");
-                if (T <= 1) hipLaunchKernelGGL((k_f32_gemv_t<1>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
+                router_fused_now = false;
+                if (T <= 1 && router906_on() && (tune & TN_TOPK) && !((tune & TN_ROUTE) && !hyb && !has_expert_peers())) {
+                    if (!d_router_ticket) { d_router_ticket = dalloc<unsigned int>(1); HCK(hipMemset(d_router_ticket, 0, sizeof(unsigned int))); }
+                    hipLaunchKernelGGL(k_router_fused906, dim3(128), dim3(256), 0, st, rw, (const float*)cur_f, F1, (const float*)tw(pm + ".gate.e_score_correction_bias"),
+                                       moe_idx, moe_w, 16, c.routed_scale, d_router_ticket, HID);
+                    router_fused_now = true;
+                } else if (T <= 1) hipLaunchKernelGGL((k_f32_gemv_t<1>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
                 else if (T <= 2) hipLaunchKernelGGL((k_f32_gemv_t<2>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
                 else if (T <= 4) hipLaunchKernelGGL((k_f32_gemv_t<4>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
                 else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
@@ -2983,7 +2996,8 @@ public:
                 const uint4* exl = route_now ? (const uint4*)(d_experts + (size_t)(il - 1) * 512) : nullptr;
                 uint4* rec = route_now ? (uint4*)slot_rec : nullptr;
                 const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
-                if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, exl, rec);
+                if (router_fused_now) {}
+                else if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, exl, rec);
                 else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, exl, rec);
             }
             size_t nz = (size_t)T * 1536;

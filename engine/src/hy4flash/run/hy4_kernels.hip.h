@@ -592,6 +592,84 @@ __global__ void __launch_bounds__(32) k_router_topk_w32(const float* __restrict_
     }
 }
 
+// ---- fused router for one decode token (HY4_ROUTER906=1): k_f32_gemv_t<1> + k_router_topk_w32 in one launch, bit-identical.
+// k_f32_gemv_t<1> runs one 256-thread block per router row (3 float4 per thread, then a block reduction: rocprofv3 ~55 us per call for
+// a 6 MB read on gfx906) and k_router_topk_w32 one 32-lane block of 16 shuffle-argmax rounds (~42 us). Here 128 blocks take 4 rows each
+// (the activation loads are shared; every row keeps the per-thread k4 order, the 32-wide shuffle tree and the 8-term final sum of
+// k_f32_gemv_t), and the last block to finish (atomic ticket) sorts the 512 (sigmoid(logit) + bias, id) pairs by a bitonic sort in LDS,
+// descending with ties to the lower id - the order k_router_topk_w32 picks them - and normalizes the weights the same way.
+__global__ void __launch_bounds__(256) k_router_fused906(const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y,
+                                                         const float* __restrict__ bias, int32_t* __restrict__ idx, float* __restrict__ w,
+                                                         int K, float scale, unsigned int* __restrict__ ticket, int HIDK) {
+    __shared__ float sh[4][8];
+    __shared__ float sv[512];
+    __shared__ float spr[512];
+    __shared__ int se[512];
+    __shared__ int s_last;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int n0 = blockIdx.x * 4;
+    const float4* x4 = (const float4*)X;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k4 = tid; k4 < HIDK / 4; k4 += 256) {
+        const float4 xv = x4[k4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float4 wv = ((const float4*)(W + (size_t)(n0 + r) * HIDK))[k4];
+            acc[r] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
+        if (lane == 0) sh[r][wave] = v;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float r = 0.f;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) r += sh[tid][q];
+        Y[n0 + tid] = r;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = (atomicAdd(ticket, 1u) == gridDim.x - 1) ? 1 : 0;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    const volatile float* vy = Y;
+    for (int e = tid; e < 512; e += 256) {
+        const float pe = sigmoidf_(vy[e]);
+        spr[e] = pe;
+        sv[e] = pe + bias[e];
+        se[e] = e;
+    }
+    __syncthreads();
+    // bitonic sort of 512 (v, id), descending by v, ties to the lower id
+    for (int size = 2; size <= 512; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int i = 2 * stride * (tid / stride) + (tid % stride);
+            const int j = i + stride;
+            const bool desc = (i & size) == 0 || size == 512;
+            const float va = sv[i], vb = sv[j];
+            const int ea = se[i], eb = se[j];
+            const bool b_first = (vb > va) || (vb == va && eb < ea);  // b ranks before a
+            if (desc ? b_first : !b_first) { sv[i] = vb; sv[j] = va; se[i] = eb; se[j] = ea; }
+            __syncthreads();
+        }
+    }
+    if (tid == 0) {
+        float sum = 0.f;
+        for (int k = 0; k < K; ++k) sum += spr[se[k]];
+        for (int k = 0; k < K; ++k) {
+            idx[k] = se[k];
+            w[k] = spr[se[k]] / (sum + 1e-20f) * scale;
+        }
+        *ticket = 0u;
+    }
+}
+
 // ---- argmax over logits [V] (one row) -> token id; 1 block of 1024
 __global__ void k_argmax(const float* __restrict__ logits, int V, int32_t* __restrict__ out) {
     __shared__ float sv[32];
