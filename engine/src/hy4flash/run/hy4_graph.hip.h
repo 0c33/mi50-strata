@@ -1690,6 +1690,15 @@ public:
             }
             d_experts = dalloc<ExpertDev>(41 * 512);
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+            // lean decode expert kernels (skmoe.hip.h, moe_lean): only when every expert of the model is S2..S4; HY4_MOE_LEAN=0 keeps the full kernels
+            bool lean = true;
+            for (int i = 0; i < 41 * 512 && lean; ++i) {
+                const ExpertRef& e = g.experts[i];
+                lean = e.gu_code >= FMT_S2 && e.gu_code <= FMT_S4 && e.dn_code >= FMT_S2 && e.dn_code <= FMT_S4;
+            }
+            const char* lv = getenv("HY4_MOE_LEAN");
+            skd::moe_lean() = (lean && !(lv && lv[0] == '0')) ? 1 : 0;
+            fprintf(stderr, "[hy4] expert formats %s S2..S4 only: lean decode expert kernels %s\n", lean ? "are" : "are not", skd::moe_lean() ? "on" : "off");
         }
 #if HY4_CUDA || HY4_HIP_PEERS
 #ifdef STRATA_HY4_DISTRIBUTED

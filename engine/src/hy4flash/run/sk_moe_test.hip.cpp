@@ -79,6 +79,7 @@ static int run_case(const char* label, int M, int pool, const std::vector<Ent>& 
     CK(hipMemcpy(d_w, wts.data(), wts.size() * 4, hipMemcpyHostToDevice));
 #ifndef SK_OLD
     skd::moe_dec_max_m() = dec_max;
+    { const char* lv = getenv("HY4_MOE_LEAN"); skd::moe_lean() = (lv && lv[0] == '1') ? 1 : 0; }  // real layers: S2..S4 only
 #else
     (void)dec_max;
 #endif
