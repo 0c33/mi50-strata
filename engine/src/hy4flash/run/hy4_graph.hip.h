@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
@@ -453,6 +457,105 @@ public:
     int vc_scan_cursor = 0;
     int32_t prev_cpu_miss[41][64] = {};
     int prev_cpu_miss_n[41] = {};
+    // ---- HY4_ASYNC_HYB=1: decode (T == 1) hybrid MoE tail without host waits.
+    // The synchronous tail has the host block on the routing copy (ev_hyb), run the CPU experts, then queue the combine
+    // and the whole next layer, so the primary GPU drains its queue every layer (rocprofv3, 2x gfx906: ~25 ms idle per
+    // ~64 ms token). Here the primary's stream writes hyb_flags[0] = seq after the routing copy, a driver thread runs the
+    // CPU experts as soon as it sees it and stores hyb_flags[16] = seq, and the stream waits for that value
+    // (hipStreamWaitValue32) before copying the CPU partial in. The host queues every layer without blocking.
+    // Single host buffers are safe: the next layer's routing copy is queued behind this layer's wait.
+    uint32_t* hyb_flags = nullptr;
+    uint32_t hyb_seq = 0;
+    struct HybJob { int ml, T; uint32_t seq; };
+    HybJob hyb_ring[256];
+    std::atomic<uint32_t> hyb_head{0};
+    std::thread hyb_thr;
+    std::atomic<bool> hyb_stop{false};
+    uint8_t h_use_async[8 * 16] = {};
+    static bool async_hyb_env() {
+        static const bool v = [] { const char* e = getenv("HY4_ASYNC_HYB"); return e && e[0] == '1'; }();
+        return v;
+    }
+    bool async_hyb_ok(int T) const {
+        return async_hyb_env() && T == 1 && hyb && !has_cold && dec_pcie_share == 0.0 && vcache_nslots <= 1 && tail_skip <= 0 &&
+               !dump && !prof2 && !cuda_graph_on && d_hyb_pack && h_hyb_pack;
+    }
+    void hyb_async_start() {
+        if (hyb_flags) return;
+        HCK(hipHostMalloc((void**)&hyb_flags, 128, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
+        std::memset(hyb_flags, 0, 128);
+        hyb_seq = 0;
+        hyb_head.store(0);
+        hyb_stop.store(false);
+        hyb_thr = std::thread([this] { hyb_driver_loop(); });
+        fprintf(stderr, "[hybrid] async decode tail on (HY4_ASYNC_HYB): CPU experts signalled through stream wait-values\n");
+    }
+    void hyb_async_stop() {
+        if (!hyb_flags) return;
+        hyb_stop.store(true, std::memory_order_release);
+        if (hyb_thr.joinable()) hyb_thr.join();
+        (void)hipHostFree(hyb_flags);
+        hyb_flags = nullptr;
+    }
+    void hyb_post(int ml, int T, uint32_t seq) {
+        const uint32_t h = hyb_head.load(std::memory_order_relaxed);
+        hyb_ring[h % 256] = {ml, T, seq};
+        hyb_head.store(h + 1, std::memory_order_release);
+    }
+    static inline void hyb_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+    }
+    void hyb_driver_loop() {
+        uint32_t taken = 0;
+        auto idle_since = std::chrono::steady_clock::now();
+        while (!hyb_stop.load(std::memory_order_acquire)) {
+            if (hyb_head.load(std::memory_order_acquire) == taken) {
+                // spin while decode is active, sleep after 5 ms without a job (prefill, between requests)
+                if (std::chrono::steady_clock::now() - idle_since > std::chrono::milliseconds(5)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                else hyb_relax();
+                continue;
+            }
+            const HybJob j = hyb_ring[taken % 256];
+            ++taken;
+            while (__atomic_load_n(&hyb_flags[0], __ATOMIC_ACQUIRE) < j.seq) {
+                if (hyb_stop.load(std::memory_order_acquire)) return;
+                hyb_relax();
+            }
+            const float* hz = reinterpret_cast<const float*>(h_hyb_pack);
+            const int32_t* hidx = reinterpret_cast<const int32_t*>(h_hyb_pack + (size_t)j.T * 1536);
+            const float* hw = reinterpret_cast<const float*>(h_hyb_pack + (size_t)j.T * 1552);
+            hyb_cpu_layer(j.ml, j.T, hz, hidx, hw);
+            __atomic_store_n(&hyb_flags[16], j.seq, __ATOMIC_RELEASE);
+            idle_since = std::chrono::steady_clock::now();
+        }
+    }
+    // CPU-only part of run_hybrid_miss_layer for the async tail (no cold tier, no PCIe share, no vcache, no tail skip):
+    // fills h_zcpu with the CPU experts' partial sum, zeros when the layer has no CPU-resident expert. No HIP calls.
+    void hyb_cpu_layer(int ml, int T, const float* hz, const int32_t* hidx, const float* hw) {
+        int ecnt[512] = {};
+        for (int i = 0; i < T * 16; ++i) { const int e = hidx[i]; if (e >= 0 && e < 512) ++ecnt[e]; }
+        if (rs_on) rs_add(ml, ecnt, true);
+        int n_cpu_pairs = 0;
+        for (int i = 0; i < T * 16; ++i) {
+            const int e = hidx[i];
+            const uint8_t u = (e >= 0 && e < 512 && g.experts[(size_t)ml * 512 + e].tier == 2 && cpu.resident(ml, e)) ? 1 : 0;
+            h_use_async[i] = u;
+            n_cpu_pairs += u;
+        }
+        if (n_cpu_pairs > 0) {
+            cpu.submit(ml, T, hz, hidx, hw, h_use_async, h_zcpu);
+            cpu.wait();
+            int pn = 0;
+            for (int e = 0; e < 512 && pn < 64; ++e)
+                if (ecnt[e] > 0 && g.experts[(size_t)ml * 512 + e].tier == 2 && cpu.resident(ml, e)) prev_cpu_miss[ml][pn++] = e;
+            prev_cpu_miss_n[ml] = pn;
+            if (ml + 1 < 41 && prev_cpu_miss_n[ml + 1] > 0) cpu.prefetch_experts(ml + 1, prev_cpu_miss[ml + 1], prev_cpu_miss_n[ml + 1]);
+        } else {
+            std::memset(h_zcpu, 0, (size_t)T * 1536 * 4);
+        }
+    }
     bool pf_active(int T) const { return pf_stream && T >= pf_min_T; }
     bool pf_use_gather(int T) const { return pf_stream && T >= pf_min_T && T < pf_gather_max_T && h_bounce[0] != nullptr; }
 
@@ -1294,6 +1397,7 @@ public:
         cg_cache.clear();
     }
     ~Runner() {
+        hyb_async_stop();
         cg_clear();
         destroy_peer_runs();
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
@@ -1301,6 +1405,7 @@ public:
     }
 #else
     ~Runner() {
+        hyb_async_stop();
         destroy_peer_runs();
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
         if (h_hyb_pack) { (void)hipHostFree(h_hyb_pack); h_hyb_pack = nullptr; }
@@ -2798,7 +2903,16 @@ public:
             HCK(hipMemcpyAsync(h_idx, moe_idx, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_w, moe_w, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
         }
-        HCK(hipEventRecord(ev_hyb, st));
+        const bool async_on = use_pack && async_hyb_ok(T);
+        uint32_t hseq = 0;
+        if (async_on) {
+            hyb_async_start();
+            hseq = ++hyb_seq;
+            HCK(hipStreamWriteValue32(st, &hyb_flags[0], hseq, 0));
+            hyb_post(ml, T, hseq);
+        } else {
+            HCK(hipEventRecord(ev_hyb, st));
+        }
         { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
         peers_launch(il, T);
         { PS _q(this, "moe_experts(gpu part)"); moe_experts(st, g.d_sec4, d_experts + (size_t)ml * 512, z_h, moe_idx, moe_w, zout_f, T, mws); }
@@ -2812,13 +2926,19 @@ public:
         }
         { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3s, H1, nz); }
         lin(pm + ".shared_experts.down_proj.weight", H1, F3s, T);  // [T][3072]
-        double t0 = now_s();
-        HCK(hipEventSynchronize(ev_hyb));
-        const float* hz_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack) : h_z;
-        const int32_t* hidx_p = use_pack ? reinterpret_cast<const int32_t*>(h_hyb_pack + (size_t)T * 1536) : h_idx;
-        const float* hw_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack + (size_t)T * 1552) : h_w;
-        run_hybrid_miss_layer(ml, T, hz_p, hidx_p, hw_p);
-        t_cpu_wait += now_s() - t0;
+        if (async_on) {
+            HCK(hipStreamWaitValue32(st, &hyb_flags[16], hseq, hipStreamWaitValueGte, 0xffffffffu));
+            HCK(hipMemcpyAsync(d_zcpu, h_zcpu, nz * 4, hipMemcpyHostToDevice, st));
+            d_zcpu_dirty = true;
+        } else {
+            double t0 = now_s();
+            HCK(hipEventSynchronize(ev_hyb));
+            const float* hz_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack) : h_z;
+            const int32_t* hidx_p = use_pack ? reinterpret_cast<const int32_t*>(h_hyb_pack + (size_t)T * 1536) : h_idx;
+            const float* hw_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack + (size_t)T * 1552) : h_w;
+            run_hybrid_miss_layer(ml, T, hz_p, hidx_p, hw_p);
+            t_cpu_wait += now_s() - t0;
+        }
         peers_gather(il, T);
         { PS _q(this, "add_f2h"); hipLaunchKernelGGL(k_add_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, z_h, nz); }
         lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);  // [T][3072]
