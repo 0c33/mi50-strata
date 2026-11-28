@@ -357,6 +357,7 @@ int main(int argc, char** argv) {
     std::string info_file;
     int64_t image_max_pixels = 4194304;
     bool load_only = false, dump = false, save_logits = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false;
+    std::string eval_path;  // --eval FILE: teacher-forced pass over the prompt, per position: argmax, NLL of the next prompt token, top-32 (id logit)
     int gen = 0, max_ctx = 0, chunk = 0 /* 0: auto from the card */, index_topk = 2048;
     bool serve = false, session_reuse = false;
 #ifdef STRATA_HY4_DISTRIBUTED
@@ -498,6 +499,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump") dump = true;
         else if (a == "--all-logits") all_logits = true;
         else if (a == "--save-logits") save_logits = true;
+        else if (a == "--eval") eval_path = nxt();
         else if (a == "--no-engram") no_engram = true;
         else if (a == "--index-topk") index_topk = atoi(nxt().c_str());
         else if (a == "--no-index") no_index = true;
@@ -793,6 +795,37 @@ int main(int argc, char** argv) {
         if (!r.forward_chunk(tok.data(), done, T, err)) {
             fprintf(stderr, "forward: %s\n", err.c_str());
             return 1;
+        }
+        if (!eval_path.empty()) {
+            static FILE* fev = fopen(eval_path.c_str(), "w");
+            r.head(T, 0);
+            HCK(hipStreamSynchronize(r.st)); r.pflush();
+            std::vector<float> lg((size_t)T * V);
+            HCK(hipMemcpy(lg.data(), r.logits, lg.size() * 4, hipMemcpyDeviceToHost));
+            for (int i = 0; i < T && fev; ++i) {
+                const int p = done + i;
+                if (p + 1 >= T0) break;
+                const float* l = &lg[(size_t)i * V];
+                int am = 0;
+                float mx = l[0];
+                for (int v = 1; v < V; ++v) if (l[v] > mx) { mx = l[v]; am = v; }
+                double se = 0.0;
+                for (int v = 0; v < V; ++v) se += std::exp((double)l[v] - mx);
+                const double lse = mx + std::log(se);
+                const int nx = tok[p + 1];
+                std::vector<std::pair<float, int>> tk(32, {-3e38f, 0});
+                for (int v = 0; v < V; ++v) {
+                    if (l[v] > tk[31].first) {
+                        int j = 31;
+                        while (j > 0 && tk[j - 1].first < l[v]) { tk[j] = tk[j - 1]; --j; }
+                        tk[j] = {l[v], v};
+                    }
+                }
+                fprintf(fev, "%d %d %.6f %.6f", p, am, lse - (double)l[nx], lse);
+                for (auto& q : tk) fprintf(fev, " %d:%.5f", q.second, q.first);
+                fprintf(fev, "\n");
+            }
+            if (fev) fflush(fev);
         }
         done += T;
         bool last = done == T0;
