@@ -1,0 +1,114 @@
+// sk_gemv906.hip.h - gfx906 (wave64, no matrix cores, power-capped clocks) trunk GEMV for M = 1, bit-identical to k_gemv / gemv_body.
+//
+// Same arithmetic as gemv_body<FMT, 1, ...>: lane u of a 32-lane group owns weights 8u..8u+7 of every 256-weight super-block of its row, the
+// super-blocks are accumulated in order (acc += eff * dot2-chain), then the same xor tree. What changes is only how the work is fed:
+//   - the whole x vector (K <= 16384 halves, 32 KB) sits in LDS after ONE barrier (gemv_body: 2 barriers per 4096-wide chunk);
+//   - the raw words of the next PF super-blocks are loaded before the current one is computed (bytes in flight to cover HBM latency);
+//   - the q -> (1024 + q) half-pair patterns of S4 / S5 / S8 are built with byte permutes and a carry-free multiply spread of the high bits
+//     (~18 VALU per super-block instead of ~34); the half values are identical, so the fp16 / fp32 results are too.
+#pragma once
+#include "skfast.hip.h"
+
+namespace hy4 {
+namespace skd {
+
+// patterns 0x6400|q(2i) | (0x6400|q(2i+1)) << 16 of the 8 weights of this lane, from the raw words a / b of load_q_raw<FMT>
+template <int FMT>
+__device__ __forceinline__ void pat906(uint32_t a, uint32_t b, uint32_t (&pat)[4]) {
+    if constexpr (FMT == FMT_S4 || FMT == FMT_S5) {
+        // t = low nibbles (q0, q2, q4, q6 in bytes 0..3), u = high nibbles (q1, q3, q5, q7)
+        uint32_t t = a & 0x0F0F0F0Fu, u = (a >> 4) & 0x0F0F0F0Fu;
+        if constexpr (FMT == FMT_S5) {
+            // bit k of b is bit 4 of q[k]: even bits -> bit 4 of the bytes of t, odd bits -> of u. x * 0x410410 moves bit 2i to 8i + 4; the extra
+            // copies only collide at 10/16/22 (carries stop at 11/17/23), so bits 4/12/20/28 are exact.
+            t |= ((b & 0x55u) * 0x410410u) & 0x10101010u;
+            u |= (((b >> 1) & 0x55u) * 0x410410u) & 0x10101010u;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pat[i] = __builtin_amdgcn_perm(u, t, 0x0c040c00u + (uint32_t)i * 0x00010001u) | 0x64006400u;
+    } else if constexpr (FMT == FMT_S8) {
+        // q = byte ^ 0x80; pair i = bytes 2i, 2i+1 of (a, b); 0x6400 | (byte ^ 0x80) = (byte, 0) ^ 0x6480
+        pat[0] = __builtin_amdgcn_perm(0u, a, 0x0c010c00u) ^ 0x64806480u;
+        pat[1] = __builtin_amdgcn_perm(0u, a, 0x0c030c02u) ^ 0x64806480u;
+        pat[2] = __builtin_amdgcn_perm(0u, b, 0x0c010c00u) ^ 0x64806480u;
+        pat[3] = __builtin_amdgcn_perm(0u, b, 0x0c030c02u) ^ 0x64806480u;
+    } else {
+        uint32_t q[8];
+        q_from_raw<FMT>(a, b, q);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pat[i] = 0x64006400u | q[2 * i] | (q[2 * i + 1] << 16);
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ void w906(uint32_t a, uint32_t b, uint32_t (&wp)[4]) {
+    uint32_t pat[4];
+    pat906<FMT>(a, b, pat);
+    const uint32_t mag = h2_splat(FMT == FMT_S8 ? 1152.0f : 1024.0f);
+    const uint32_t hh = h2_splat(sk_half<FMT>());
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t w = h2_sub(pat[i], mag);
+        if (FMT != FMT_S8) w = h2_sub(w, hh);
+        wp[i] = w;
+    }
+}
+
+template <int FMT>
+struct Raw906 {
+    uint32_t d, ub, a, b;
+};
+template <int FMT>
+__device__ __forceinline__ Raw906<FMT> raw906(const uint8_t* blk, int lane) {
+    Raw906<FMT> r;
+    r.d = ld16(blk);
+    r.ub = blk[2 + (lane >> 3)];
+    load_q_raw<FMT>(blk + 6, lane, r.a, r.b);
+    return r;
+}
+
+template <int FMT>
+__device__ __forceinline__ float sb906(const Raw906<FMT>& r, const uint4 xv) {
+    const float D = h2f_bits((uint16_t)r.d);
+    const float eff = D * ((float)r.ub * (1.0f / 255.0f));  // = sk_eff<FMT>
+    uint32_t wp[4];
+    w906<FMT>(r.a, r.b, wp);
+    float p = dot2f(wp[0], xv.x, 0.f);
+    p = dot2f(wp[1], xv.y, p);
+    p = dot2f(wp[2], xv.z, p);
+    p = dot2f(wp[3], xv.w, p);
+    return eff * p;  // caller: acc += (contracted to one fma like gemv_body)
+}
+
+// grid = ceil(N / NW), block = NW * 32, dynamic LDS = K * 2 bytes (K <= 16384, K % 256 == 0). M = 1.
+template <int FMT, int NW, int PF>
+__global__ void __launch_bounds__(NW * 32) k_gemv906_m1(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X, float* __restrict__ Y) {
+    extern __shared__ uint4 xs906[];
+    const int n8 = K >> 3;
+    for (int i = threadIdx.x; i < n8; i += NW * 32) xs906[i] = *(const uint4*)(X + (size_t)i * 8);
+    __syncthreads();
+    constexpr int SB = sk_sb_bytes(FMT);
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NW + wave;
+    const int nsb = K >> 8;
+    const uint8_t* rp = W + (size_t)(row < N ? row : N - 1) * nsb * SB;
+    float acc = 0.f;
+    Raw906<FMT> ring[PF];
+#pragma unroll
+    for (int j = 0; j < PF; ++j) ring[j] = raw906<FMT>(rp + (size_t)(j < nsb ? j : nsb - 1) * SB, lane);
+    for (int s0 = 0; s0 < nsb; s0 += PF) {
+#pragma unroll
+        for (int j = 0; j < PF; ++j) {
+            const int s = s0 + j;
+            const Raw906<FMT> cur = ring[j];
+            if (s + PF < nsb) ring[j] = raw906<FMT>(rp + (size_t)(s + PF) * SB, lane);
+            if (s < nsb) acc += sb906<FMT>(cur, xs906[s * 32 + lane]);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor(acc, off);
+    if (lane == 0 && row < N) Y[row] = acc;
+}
+
+}  // namespace skd
+}  // namespace hy4

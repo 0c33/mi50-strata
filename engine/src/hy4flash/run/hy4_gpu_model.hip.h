@@ -893,6 +893,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
                 est_host_need / 1e9, ram_budget_gb, avail_gb, lim_gb);
     }
     double dyn_frac = (ng == 1) ? 1.0 : 0.0;
+    // multi-GPU adaptive vcache (opt-in): HY4_VCACHE_FRAC of the primary GPU's expert budget becomes dynamic slots (decode-score driven promotions of
+    // RAM experts); the peers keep their static sets. Single-GPU behaviour unchanged.
+    const bool mg_vc = ng > 1 && getenv("HY4_VCACHE_FRAC") != nullptr;
+    if (mg_vc) dyn_frac = std::max(0.0, std::min(0.9, atof(getenv("HY4_VCACHE_FRAC"))));
     if (ng == 1) {
         if (getenv("HY4_VCACHE_FRAC")) {
             dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
@@ -912,7 +916,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     size_t static_budget = vram_budget;
     int dyn_slots = 0;
     size_t dyn_bytes = 0;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
+    if ((ng == 1 || mg_vc) && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
         size_t want_dyn = (size_t)((double)vram_budget * dyn_frac);
         dyn_slots = (int)(want_dyn / max_body_sz);
         dyn_bytes = (size_t)dyn_slots * max_body_sz;
@@ -1156,7 +1160,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     uint64_t vb = vb_gpu[0];
     // Size adaptive vcache slots to the largest remaining non-VRAM (tier != 0) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
     size_t vcache_slot_sz = max_body_sz;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
+    if ((ng == 1 || mg_vc) && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
         size_t t2_max = 0;
         for (size_t i = 0; i < N; ++i)
             if (tier[i] != 0) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
