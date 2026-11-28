@@ -112,3 +112,107 @@ __global__ void __launch_bounds__(NW * 32) k_gemv906_m1(const uint8_t* __restric
 
 }  // namespace skd
 }  // namespace hy4
+
+// ---------------------------------------------------------------- v2: buffer loads + 512-based patterns (one exact fp16 subtraction per pair)
+// (512 + q) - (512 + H) = q - H exactly in fp16 (the spacing in [512, 1024) is 0.5 and every value involved is a multiple of 0.5), the same value
+// the engine gets from ((1024 + q) - 1024) - H. Pattern for 512 + q: 0x6000 | (2q).
+namespace hy4 {
+namespace skd {
+
+template <int FMT>
+__device__ __forceinline__ void w906b(uint32_t a, uint32_t b, uint32_t (&wp)[4]) {
+    if constexpr (FMT == FMT_S4 || FMT == FMT_S5) {
+        uint32_t t = (a << 1) & 0x1E1E1E1Eu, u = (a >> 3) & 0x1E1E1E1Eu;  // 2 * low / high nibble per byte
+        if constexpr (FMT == FMT_S5) {
+            t |= __umul24(b & 0x55u, 0x820820u) & 0x20202020u;  // bit 2i of b -> bit 8i+5 (the extra product terms carry only into bits 11/17/23 +1)
+            u |= __umul24((b >> 1) & 0x55u, 0x820820u) & 0x20202020u;
+        }
+        const uint32_t c = h2_splat(512.0f + sk_half<FMT>());
+#pragma unroll
+        for (int i = 0; i < 4; ++i) wp[i] = h2_sub(__builtin_amdgcn_perm(u, t, 0x0c040c00u + (uint32_t)i * 0x00010001u) | 0x60006000u, c);
+    } else if constexpr (FMT == FMT_S8) {
+        const uint32_t mag = h2_splat(1152.0f);
+        wp[0] = h2_sub(__builtin_amdgcn_perm(0u, a, 0x0c010c00u) ^ 0x64806480u, mag);
+        wp[1] = h2_sub(__builtin_amdgcn_perm(0u, a, 0x0c030c02u) ^ 0x64806480u, mag);
+        wp[2] = h2_sub(__builtin_amdgcn_perm(0u, b, 0x0c010c00u) ^ 0x64806480u, mag);
+        wp[3] = h2_sub(__builtin_amdgcn_perm(0u, b, 0x0c030c02u) ^ 0x64806480u, mag);
+    } else {
+        w906<FMT>(a, b, wp);
+    }
+}
+
+// per-lane byte offsets inside a super-block (relative to the row start + s * SB)
+template <int FMT>
+struct Off906 {
+    int ub, a, b;
+    __device__ Off906(int lane) {
+        ub = 2 + (lane >> 3);
+        if constexpr (FMT == FMT_S8) { a = 6 + 8 * lane; b = 6 + 8 * lane + 4; }
+        else if constexpr (FMT == FMT_S6) { a = 6 + 4 * lane; b = 6 + 128 + 2 * lane; }
+        else if constexpr (FMT == FMT_S5) { a = 6 + 4 * lane; b = 6 + 128 + lane; }
+        else if constexpr (FMT == FMT_S4) { a = 6 + 4 * lane; b = 0; }
+        else { a = 0; b = 0; }
+    }
+};
+
+template <int FMT>
+__device__ __forceinline__ Raw906<FMT> rawb(__amdgpu_buffer_rsrc_t rs, int row_off, const Off906<FMT>& o, int soff) {
+    Raw906<FMT> r;
+    r.d = __builtin_amdgcn_raw_buffer_load_b16(rs, row_off, soff, 0);
+    r.ub = __builtin_amdgcn_raw_buffer_load_b8(rs, row_off + o.ub, soff, 0);
+    if constexpr (FMT == FMT_S4 || FMT == FMT_S5 || FMT == FMT_S6 || FMT == FMT_S8)
+        r.a = __builtin_amdgcn_raw_buffer_load_b32(rs, row_off + o.a, soff, 0);  // 2-byte aligned for half of the super-blocks: gfx9 unaligned mode
+    else r.a = 0;
+    if constexpr (FMT == FMT_S5) r.b = __builtin_amdgcn_raw_buffer_load_b8(rs, row_off + o.b, soff, 0);
+    else if constexpr (FMT == FMT_S6) r.b = __builtin_amdgcn_raw_buffer_load_b16(rs, row_off + o.b, soff, 0);
+    else if constexpr (FMT == FMT_S8) r.b = __builtin_amdgcn_raw_buffer_load_b32(rs, row_off + o.b, soff, 0);
+    else r.b = 0;
+    return r;
+}
+
+template <int FMT>
+__device__ __forceinline__ float sb906b(const Raw906<FMT>& r, const uint4 xv) {
+    const float D = h2f_bits((uint16_t)r.d);
+    const float eff = D * ((float)r.ub * (1.0f / 255.0f));
+    uint32_t wp[4];
+    w906b<FMT>(r.a, r.b, wp);
+    float p = dot2f(wp[0], xv.x, 0.f);
+    p = dot2f(wp[1], xv.y, p);
+    p = dot2f(wp[2], xv.z, p);
+    p = dot2f(wp[3], xv.w, p);
+    return eff * p;
+}
+
+// M = 1, S4 / S5 / S8 (others: k_gemv). grid = ceil(N / NW), block = NW * 32, dynamic LDS = K * 2 bytes (K <= 16384), weights < 4 GB.
+template <int FMT, int NW, int PF>
+__global__ void __launch_bounds__(NW * 32) k_gemv906b_m1(const uint8_t* __restrict__ W, int N, int K, const __half* __restrict__ X, float* __restrict__ Y) {
+    extern __shared__ uint4 xs906b[];
+    const int n8 = K >> 3;
+    for (int i = threadIdx.x; i < n8; i += NW * 32) xs906b[i] = *(const uint4*)(X + (size_t)i * 8);
+    __syncthreads();
+    constexpr int SB = sk_sb_bytes(FMT);
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * NW + wave;
+    const int nsb = K >> 8;
+    const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void*)W, (short)0, (int)((size_t)N * nsb * SB), 0x00027000);
+    const int row_off = (row < N ? row : N - 1) * nsb * SB;
+    const Off906<FMT> o(lane);
+    float acc = 0.f;
+    Raw906<FMT> ring[PF];
+#pragma unroll
+    for (int j = 0; j < PF; ++j) ring[j] = rawb<FMT>(rs, row_off, o, (j < nsb ? j : nsb - 1) * SB);
+    for (int s0 = 0; s0 < nsb; s0 += PF) {
+#pragma unroll
+        for (int j = 0; j < PF; ++j) {
+            const int s = s0 + j;
+            if (s < nsb) acc += sb906b<FMT>(ring[j], xs906b[s * 32 + lane]);  // consume the slot first, then refill it (no register copies)
+            if (s + PF < nsb) ring[j] = rawb<FMT>(rs, row_off, o, (s + PF) * SB);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor(acc, off);
+    if (lane == 0 && row < N) Y[row] = acc;
+}
+
+}  // namespace skd
+}  // namespace hy4
