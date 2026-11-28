@@ -403,6 +403,41 @@ __global__ void __launch_bounds__(256) MOE_OCC k_moe_gu_dec1(const uint8_t* __re
     (void)wave;
 }
 
+// rows-per-wave variants (HY4_MOE906W): the caller fills xs and syncs once, then runs rpw rows per 32-lane group. Same per-row math as gu1_fmt / dn1_fmt.
+template <int FMT>
+__device__ __forceinline__ void gu1_row(const uint8_t* gu, int r, int y, const uint4* xs, __half* h2, const __half* sqx) {
+    constexpr int SB = sk_sb_bytes(FMT);
+    const int lane = threadIdx.x & 31;
+    RowRaw<FMT> g, u;
+    row_raw_load<FMT>(gu + (size_t)r * 6 * SB, lane, g);
+    row_raw_load<FMT>(gu + (size_t)(MOE_D + r) * 6 * SB, lane, u);
+    float ag = row_raw_dot<FMT>(g, xs, lane), au = row_raw_dot<FMT>(u, xs, lane);
+    const float sq = __half2float(sqx[r]);
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) { ag += __shfl_xor(ag, o); au += __shfl_xor(au, o); }
+    if (lane == 0) {
+        const float sg = ag / (1.0f + expf(-ag));
+        const float hh = fminf(sg, 10.0f) * fminf(fmaxf(au, -10.0f), 10.0f);
+        h2[(size_t)y * MOE_D + r] = __float2half(hh / sq);
+    }
+}
+template <int FMT>
+__device__ __forceinline__ void dn1_row(const uint8_t* dn, int r0, int y, const uint4* xs, const float* topk_w, float* yb) {
+    constexpr int SB = sk_sb_bytes(FMT);
+    const int lane = threadIdx.x & 31;
+    RowRaw<FMT> a0, a1;
+    row_raw_load<FMT>(dn + (size_t)r0 * 6 * SB, lane, a0);
+    row_raw_load<FMT>(dn + (size_t)(r0 + 1) * 6 * SB, lane, a1);
+    float v0 = row_raw_dot<FMT>(a0, xs, lane), v1 = row_raw_dot<FMT>(a1, xs, lane);
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) { v0 += __shfl_xor(v0, o); v1 += __shfl_xor(v1, o); }
+    if (lane == 0) {
+        const float w = topk_w[y];
+        yb[(size_t)y * MOE_D + r0] = v0 * w;
+        yb[(size_t)y * MOE_D + r0 + 1] = v1 * w;
+    }
+}
+
 template <int FMT>
 __device__ __forceinline__ void dn1_fmt(const uint8_t* dn, int r0, int y, const uint4 hv, uint4* xs, const float* topk_w, float* yb) {
     constexpr int SB = sk_sb_bytes(FMT);
@@ -491,7 +526,7 @@ __global__ void __launch_bounds__(256) MOE_OCC k_moe_dn_dec1(const uint8_t* __re
 template <bool L = false>
 __global__ void __launch_bounds__(256) MOE_OCC k_moe_gu_dec1_wl(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const __half* __restrict__ z,
                                                         const int* __restrict__ off, const int* __restrict__ pairs, const int* __restrict__ wl1, const int* __restrict__ n1,
-                                                        __half* __restrict__ h2, const float* __restrict__ zf) {
+                                                        __half* __restrict__ h2, const float* __restrict__ zf, int rpw = 1) {
     if ((int)blockIdx.y >= *n1) return;
     const int e = wl1[blockIdx.y];
     const int base = off[e];
@@ -502,10 +537,26 @@ __global__ void __launch_bounds__(256) MOE_OCC k_moe_gu_dec1_wl(const uint8_t* _
     uint4 zv = make_uint4(0, 0, 0, 0);
     if (threadIdx.x < 192) zv = load_z8(z ? z + (size_t)tok * MOE_D : nullptr, zf ? zf + (size_t)tok * MOE_D : nullptr, threadIdx.x);
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + wave;
     const uint8_t* body = sec4 + ed.body_off;
     const uint8_t* gu = body + 3072;
     const __half* sqx = (const __half*)body;
+    if constexpr (L) {
+        if (rpw > 1) {
+            if (threadIdx.x < 192) xs[threadIdx.x] = zv;
+            __syncthreads();
+            for (int q = 0; q < rpw; ++q) {
+                const int rq = (blockIdx.x * 8 + wave) * rpw + q;
+                switch (ed.gu_code) {
+                    case FMT_S2: gu1_row<FMT_S2>(gu, rq, base, xs, h2, sqx); break;
+                    case FMT_S3: gu1_row<FMT_S3>(gu, rq, base, xs, h2, sqx); break;
+                    case FMT_S4: gu1_row<FMT_S4>(gu, rq, base, xs, h2, sqx); break;
+                    default: break;
+                }
+            }
+            return;
+        }
+    }
+    const int r = blockIdx.x * 8 + wave;
     switch (ed.gu_code) {
         case FMT_S2: gu1_fmt<FMT_S2>(gu, r, base, zv, xs, h2, sqx); break;
         case FMT_S3: gu1_fmt<FMT_S3>(gu, r, base, zv, xs, h2, sqx); break;
@@ -526,7 +577,7 @@ __global__ void __launch_bounds__(256) MOE_OCC k_moe_gu_dec1_wl(const uint8_t* _
 template <bool L = false>
 __global__ void __launch_bounds__(256) MOE_OCC k_moe_dn_dec1_wl(const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex, const float* __restrict__ topk_w,
                                                         const int* __restrict__ off, const int* __restrict__ pairs, const int* __restrict__ wl1, const int* __restrict__ n1,
-                                                        const __half* __restrict__ h2, float* __restrict__ y) {
+                                                        const __half* __restrict__ h2, float* __restrict__ y, int rpw = 1) {
     if ((int)blockIdx.y >= *n1) return;
     const int e = wl1[blockIdx.y];
     const int base = off[e];
@@ -538,6 +589,22 @@ __global__ void __launch_bounds__(256) MOE_OCC k_moe_dn_dec1_wl(const uint8_t* _
     if (threadIdx.x < 192) hv = *(const uint4*)(h2 + (size_t)base * MOE_D + threadIdx.x * 8);
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const uint8_t* dn = sec4 + ed.body_off + ed.dn_off;
+    if constexpr (L) {
+        if (rpw > 1) {
+            if (threadIdx.x < 192) xs[threadIdx.x] = hv;
+            __syncthreads();
+            for (int q = 0; q < rpw; ++q) {
+                const int rq = ((blockIdx.x * 8 + wave) * rpw + q) * 2;
+                switch (ed.dn_code) {
+                    case FMT_S2: dn1_row<FMT_S2>(dn, rq, pid, xs, topk_w, y); break;
+                    case FMT_S3: dn1_row<FMT_S3>(dn, rq, pid, xs, topk_w, y); break;
+                    case FMT_S4: dn1_row<FMT_S4>(dn, rq, pid, xs, topk_w, y); break;
+                    default: break;
+                }
+            }
+            return;
+        }
+    }
     const int r0 = (blockIdx.x * 8 + wave) * 2;
     switch (ed.dn_code) {
         case FMT_S2: dn1_fmt<FMT_S2>(dn, r0, pid, hv, xs, topk_w, y); break;
@@ -1556,8 +1623,11 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         // Experts with cnt == 1 run the fast raw-load-pipelined 1-token kernels (3 KB LDS, ~223 GB/s);
         // experts with cnt >= 2 run k_moe_*_dec<MT> on the compact wlm list (wl64 / wcnt+2). Bit-identical to M=1!
         const bool ln = skd::moe_lean() != 0;
-        hipLaunchKernelGGL(ln ? skd::k_moe_gu_dec1_wl<true> : skd::k_moe_gu_dec1_wl<false>, dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, experts, z, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, z_f32);
-        hipLaunchKernelGGL(ln ? skd::k_moe_dn_dec1_wl<true> : skd::k_moe_dn_dec1_wl<false>, dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, experts, topk_w, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, w.y);
+        // HY4_MOE906W (lean kernels only): rows per 32-lane group in the one-token-pair kernels (2, 4, 8)
+        static const int rpw1 = [] { const char* e = getenv("HY4_MOE906W"); const int v = e ? atoi(e) : 1; return (v == 2 || v == 4 || v == 8) ? v : 1; }();
+        const int r1 = ln ? rpw1 : 1;
+        hipLaunchKernelGGL(ln ? skd::k_moe_gu_dec1_wl<true> : skd::k_moe_gu_dec1_wl<false>, dim3(MOE_D / (8 * r1), eb), dim3(256), 0, s, sec4_base, experts, z, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, z_f32, r1);
+        hipLaunchKernelGGL(ln ? skd::k_moe_dn_dec1_wl<true> : skd::k_moe_dn_dec1_wl<false>, dim3(MOE_D / (16 * r1), eb), dim3(256), 0, s, sec4_base, experts, topk_w, w.off, w.pairs, w.wl32, w.wcnt + 1, w.h2, w.y, r1);
         if (M > 1) {
             const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
             static const int rpw = [] { const char* e = getenv("HY4_MOE906"); const int v = e ? atoi(e) : 1; return (v == 2 || v == 4 || v == 8) ? v : 1; }();
