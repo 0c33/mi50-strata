@@ -1116,6 +1116,11 @@ public:
         uint8_t has_layer[41] = {};  // 1 iff peer holds >= 1 expert for MoE layer ml (skips empty peer transfers under --layer-split!)
         hipStream_t st = nullptr;
         hipEvent_t ev_in = nullptr, ev_out = nullptr;
+        // HY4_PEER_WAITVALUE=1: the primary -> peer -> primary hand-off uses sequence flags in pinned host memory
+        // (hipStreamWriteValue32 / hipStreamWaitValue32) instead of the two cross-device events. flag[0] = input ready,
+        // flag[1] = result ready; seq counts the layers handed over.
+        uint32_t* flag = nullptr;
+        uint32_t seq = 0;
         ExpertDev* d_experts = nullptr;
         __half* z_h = nullptr;
         int32_t* idx = nullptr;
@@ -1128,6 +1133,10 @@ public:
         float *h_w = nullptr, *h_zout = nullptr;
     };
     std::vector<PeerRun> peer_runs;
+    static bool peer_waitvalue() {
+        static const bool v = [] { const char* e = getenv("HY4_PEER_WAITVALUE"); return e && e[0] == '1'; }();
+        return v;
+    }
     void destroy_peer_runs() {
 #if HY4_CUDA || HY4_HIP_PEERS
         for (auto& pr : peer_runs) {
@@ -1138,6 +1147,7 @@ public:
             if (pr.h_idx) { (void)hipHostFree(pr.h_idx); pr.h_idx = nullptr; }
             if (pr.h_w) { (void)hipHostFree(pr.h_w); pr.h_w = nullptr; }
             if (pr.h_zout) { (void)hipHostFree(pr.h_zout); pr.h_zout = nullptr; }
+            if (pr.flag) { (void)hipHostFree(pr.flag); pr.flag = nullptr; }
             HCK(hipSetDevice(pr.dev));
             if (pr.ev_out) { (void)hipEventDestroy(pr.ev_out); pr.ev_out = nullptr; }
             if (pr.st) { (void)hipStreamDestroy(pr.st); pr.st = nullptr; }
@@ -1184,9 +1194,16 @@ public:
                 HCK(hipMemcpyAsync(pr.h_idx, moe_idx, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
                 HCK(hipMemcpyAsync(pr.h_w, moe_w, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
             }
-            HCK(hipEventRecord(pr.ev_in, st));
+            const bool wv = pr.flag != nullptr;
+            if (wv) {
+                ++pr.seq;
+                HCK(hipStreamWriteValue32(st, &pr.flag[0], pr.seq, 0));
+            } else {
+                HCK(hipEventRecord(pr.ev_in, st));
+            }
             HCK(hipSetDevice(pr.dev));
-            HCK(hipStreamWaitEvent(pr.st, pr.ev_in, 0));
+            if (wv) HCK(hipStreamWaitValue32(pr.st, &pr.flag[0], pr.seq, hipStreamWaitValueGte, 0xffffffffu));
+            else HCK(hipStreamWaitEvent(pr.st, pr.ev_in, 0));
             if (pr.can_p2p) {
                 HCK(hipMemcpyPeerAsync(pr.z_h, pr.dev, z_h, g.primary_gpu, nz * 2, pr.st));
                 HCK(hipMemcpyPeerAsync(pr.idx, pr.dev, moe_idx, g.primary_gpu, (size_t)T * 16 * 4, pr.st));
@@ -1202,7 +1219,8 @@ public:
             } else {
                 HCK(hipMemcpyAsync(pr.h_zout, pr.zout, nz * 4, hipMemcpyDeviceToHost, pr.st));
             }
-            HCK(hipEventRecord(pr.ev_out, pr.st));
+            if (wv) HCK(hipStreamWriteValue32(pr.st, &pr.flag[1], pr.seq, 0));
+            else HCK(hipEventRecord(pr.ev_out, pr.st));
             HCK(hipSetDevice(g.primary_gpu));
         }
 #else
@@ -1221,7 +1239,8 @@ public:
 #endif
         for (auto& pr : peer_runs) {
             if (!pr.has_layer[il - 1]) continue;
-            HCK(hipStreamWaitEvent(st, pr.ev_out, 0));
+            if (pr.flag) HCK(hipStreamWaitValue32(st, &pr.flag[1], pr.seq, hipStreamWaitValueGte, 0xffffffffu));
+            else HCK(hipStreamWaitEvent(st, pr.ev_out, 0));
             if (!pr.can_p2p) {
                 HCK(hipMemcpyAsync(pr.d_zpeer0, pr.h_zout, nz * 4, hipMemcpyHostToDevice, st));
             }
@@ -1577,6 +1596,11 @@ public:
                 if (pr.can_p2p) ++p2p_cnt;
                 pr.d_zpeer0 = dalloc<float>((size_t)Tc * 1536);
                 HCK(hipEventCreateWithFlags(&pr.ev_in, hipEventDisableTiming));
+                if (peer_waitvalue()) {
+                    HCK(hipHostMalloc((void**)&pr.flag, 64, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
+                    pr.flag[0] = pr.flag[1] = 0;
+                    pr.seq = 0;
+                }
                 if (!pr.can_p2p) {
                     HCK(hipHostMalloc((void**)&pr.h_z, (size_t)Tc * 1536 * 2, hipHostMallocPortable));
                     HCK(hipHostMalloc((void**)&pr.h_idx, (size_t)Tc * 16 * 4, hipHostMallocPortable));
