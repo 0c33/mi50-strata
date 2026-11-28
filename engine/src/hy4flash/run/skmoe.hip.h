@@ -1568,6 +1568,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
                        w.off, w.pairs, w.wl64, w.wcnt + 2, w.h2, w.y, rpw)
             if (M <= 2) { HY4_DEC(2); }
             else if (M <= 4) { HY4_DEC(4); }
+            else if (M <= 6) { HY4_DEC(6); }  // k <= 5 drafts per verify step: fewer VGPRs than MT = 8 (per-token math independent of MT)
             else if (M <= 8) { HY4_DEC(8); }
 #if !HY4_CUDA
             else { HY4_DEC(16); }
