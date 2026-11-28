@@ -52,7 +52,11 @@ public:
     double tv[9] = {};  // verify ms by m (EMA), 0 = not measured
     long tv_step[9] = {};  // spec_iters at last tv[m] measurement (for cold-start stale refresh)
     int tv_cnt[9] = {};
-    static constexpr double DM[8] = {16.0, 26.5, 35.6, 43.9, 51.4, 58.2, 64.8, 70.8};
+    // Measured on 2x MI50 (h12-dfly2.log, 8k prompt, decode-only expert profile):
+    // verify ms by m = 0/62.3/93.1/100.4/104.9/117.1/135.8/163.4. The old table came
+    // from a tensor-core machine and made choose_m() over-estimate cheap small windows,
+    // causing needless P-doubling backoffs. Only affects speculation length, never model math.
+    static constexpr double DM[8] = {16.0, 62.3, 93.1, 100.4, 104.9, 117.1, 135.8, 163.4};
     static double dm_scale(int m) { return (5.1 + 0.127 * DM[std::max(1, std::min(m, 8)) - 1]) / 7.13; }
     // confidence calibration, buckets by conf
     static constexpr float EDGE[5] = {0.2f, 0.4f, 0.6f, 0.8f, 0.9f};
