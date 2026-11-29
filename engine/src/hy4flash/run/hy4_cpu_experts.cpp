@@ -1836,11 +1836,69 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
     const char* numa_env = std::getenv("STRATA_NUMA_ARENA");
     if (!numa_env || numa_env[0] != '0') rpins = pin_list(nr);
     std::vector<std::thread> rt;
-    for (int i = 0; i < nr; ++i) {
-        rt.emplace_back([&, i]() {
-            if ((size_t)i < rpins.size()) pin_current_thread(rpins[i]);
-            reader();
-        });
+    if (numa0_region > 0) {
+        // HY4_NUMA0_GB: first-touch placement (mbind is refused inside default-seccomp containers): node-0 runs are read by threads pinned
+        // to HY4_NUMA0_CPUS, the others by threads on HY4_NUMA1_CPUS, so each page is allocated on its node (default / local policy)
+        auto parse = [](const char* e) {
+            std::vector<int> out;
+            const char* q = e ? e : "";
+            while (*q) {
+                char* end = nullptr;
+                long a = std::strtol(q, &end, 10);
+                if (end == q) break;
+                long b = a;
+                if (*end == '-') { q = end + 1; b = std::strtol(q, &end, 10); }
+                for (long c = a; c <= b; ++c) out.push_back((int)c);
+                q = (*end == ',') ? end + 1 : end;
+            }
+            return out;
+        };
+        const std::vector<int> c0 = parse(std::getenv("HY4_NUMA0_CPUS")), c1 = parse(std::getenv("HY4_NUMA1_CPUS"));
+        std::vector<Run> r0, r1;
+        for (const Run& r : runs) (r.arena_off < numa0_region ? r0 : r1).push_back(r);
+        auto read_list = [&](const std::vector<Run>& list, const std::vector<int>& cpus, int nthr) {
+            std::atomic<size_t> nx{0};
+            std::vector<std::thread> th;
+            for (int i = 0; i < nthr; ++i)
+                th.emplace_back([&, i]() {
+                    if (!cpus.empty()) { CpuTarget t; t.cpu = cpus[(size_t)i % cpus.size()]; pin_current_thread(t); }
+                    for (;;) {
+                        const size_t k = nx.fetch_add(1);
+                        if (k >= list.size() || fail.load()) return;
+                        const Run& r = list[k];
+                        size_t want = (size_t)r.bytes, got = f.read_at(r.file_off, arena + r.arena_off, want);
+                        if (got < want && r.file_off + got < f.size()) fail.store(true);
+                    }
+                });
+            for (auto& t : th) t.join();
+        };
+        std::thread t0([&] { read_list(r0, c0, 2); });
+        std::thread t1([&] { read_list(r1, c1, 2); });
+        t0.join();
+        t1.join();
+        std::fprintf(stderr, "[cpuexp] numa: first-touch load: %zu runs by node-0 readers (%s), %zu by node-1 readers (%s)\n", r0.size(),
+                     c0.empty() ? "unpinned" : "pinned", r1.size(), c1.empty() ? "unpinned" : "pinned");
+        if (std::FILE* nm = std::fopen("/proc/self/numa_maps", "r")) {  // where the arena pages really are
+            char ln[4096];
+            const unsigned long want = (unsigned long)(uintptr_t)arena_base;
+            while (std::fgets(ln, sizeof ln, nm)) {
+                if (std::strtoul(ln, nullptr, 16) != want) continue;
+                const char* n0 = std::strstr(ln, " N0="); const char* n1 = std::strstr(ln, " N1=");
+                const char* kp = std::strstr(ln, " kernelpagesize_kB=");
+                const double kb = kp ? std::atof(kp + 19) : 4.0;
+                std::fprintf(stderr, "[cpuexp] numa: arena resident on node 0 %.2f GB, node 1 %.2f GB (numa_maps)\n",
+                             n0 ? std::atof(n0 + 4) * kb / 1e6 : 0.0, n1 ? std::atof(n1 + 4) * kb / 1e6 : 0.0);
+                break;
+            }
+            std::fclose(nm);
+        }
+    } else {
+        for (int i = 0; i < nr; ++i) {
+            rt.emplace_back([&, i]() {
+                if ((size_t)i < rpins.size()) pin_current_thread(rpins[i]);
+                reader();
+            });
+        }
     }
     for (auto& t : rt) t.join();
     if (fail.load()) { err = "short read while loading expert bodies"; return false; }

@@ -617,7 +617,13 @@ public:
                 }
                 lay.resize(lay.size() - n_cpu);
             }
-            std::sort(lay.begin(), lay.end());
+            // group by expert rank (= the arena address order of the one-node layout): the prefill groups, and so the accumulation order of
+            // their expert outputs, must not depend on where the CPU arena put a body (HY4_NUMA0_GB lays node-0 experts out first)
+            std::sort(lay.begin(), lay.end(), [&](const auto& a, const auto& b) {
+                const int ra = (int)g.expert_rank.size() > l * 512 + a.second ? g.expert_rank[l * 512 + a.second] : a.second;
+                const int rb = (int)g.expert_rank.size() > l * 512 + b.second ? g.expert_rank[l * 512 + b.second] : b.second;
+                return ra != rb ? ra < rb : a.second < b.second;
+            });
             pf_layer_first[l] = seq;
             pf_groups[l].emplace_back();
             gexp[l].emplace_back();
