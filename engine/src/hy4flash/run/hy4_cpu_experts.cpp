@@ -1878,19 +1878,21 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         t1.join();
         std::fprintf(stderr, "[cpuexp] numa: first-touch load: %zu runs by node-0 readers (%s), %zu by node-1 readers (%s)\n", r0.size(),
                      c0.empty() ? "unpinned" : "pinned", r1.size(), c1.empty() ? "unpinned" : "pinned");
-        if (std::FILE* nm = std::fopen("/proc/self/numa_maps", "r")) {  // where the arena pages really are
-            char ln[4096];
-            const unsigned long want = (unsigned long)(uintptr_t)arena_base;
+        if (std::FILE* nm = std::fopen("/proc/self/numa_maps", "r")) {  // where the arena pages really are (sum of every VMA in it:
+            char ln[8192];                                                // madvise / alignment split the mapping)
+            const unsigned long lo = (unsigned long)(uintptr_t)arena, hi = lo + (unsigned long)cursor;
+            double g0 = 0, g1 = 0;
             while (std::fgets(ln, sizeof ln, nm)) {
-                if (std::strtoul(ln, nullptr, 16) != want) continue;
+                const unsigned long st = std::strtoul(ln, nullptr, 16);
+                if (st < lo || st >= hi) continue;
                 const char* n0 = std::strstr(ln, " N0="); const char* n1 = std::strstr(ln, " N1=");
                 const char* kp = std::strstr(ln, " kernelpagesize_kB=");
                 const double kb = kp ? std::atof(kp + 19) : 4.0;
-                std::fprintf(stderr, "[cpuexp] numa: arena resident on node 0 %.2f GB, node 1 %.2f GB (numa_maps)\n",
-                             n0 ? std::atof(n0 + 4) * kb / 1e6 : 0.0, n1 ? std::atof(n1 + 4) * kb / 1e6 : 0.0);
-                break;
+                g0 += n0 ? std::atof(n0 + 4) * kb / 1e6 : 0.0;
+                g1 += n1 ? std::atof(n1 + 4) * kb / 1e6 : 0.0;
             }
             std::fclose(nm);
+            std::fprintf(stderr, "[cpuexp] numa: arena resident on node 0 %.2f GB, node 1 %.2f GB (numa_maps)\n", g0, g1);
         }
     } else {
         for (int i = 0; i < nr; ++i) {
@@ -2625,7 +2627,8 @@ void CpuExperts::Impl::flow_phase(int tid, const Job& J, int t0, int Tc) {
         for (int c = tid; c < NUNIT; c += nth) combine_cols(J, t0, Tc, c);
         return;
     }
-    if (numa0_region > 0 && !cold_job) {
+    static const bool numa_flow = [] { const char* e = std::getenv("HY4_NUMA_FLOW"); return !(e && e[0] == '0'); }();
+    if (numa0_region > 0 && !cold_job && numa_flow) {
         // per-node queues: drain this thread's node first, then help the other node (no deadlock: every gate/up unit of a queue is
         // claimed before its first down unit, and gate/up units never wait)
         auto run_node = [&](PadCnt& ctr, int a_lo, int a_hi) {
