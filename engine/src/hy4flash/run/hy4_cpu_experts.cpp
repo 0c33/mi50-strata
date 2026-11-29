@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,10 @@
 #include <thread>
 
 #include "hy4_io.h"
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
@@ -267,6 +272,7 @@ struct Rec {
     uint8_t gu = 0, dn = 0;
     uint32_t gu_sb = 0, dn_sb = 0;  // superblock bytes
     bool cold = false;              // not in the arena: the body is read from the .strata file on demand (set_cold_experts)
+    uint8_t node = 1;               // HY4_NUMA0_GB: NUMA node of the arena range holding the body (0 = node-0 range)
     uint64_t file_off = 0;          // absolute file offset of the body (4 KiB aligned)
 };
 
@@ -1532,6 +1538,15 @@ struct CpuExperts::Impl {
     std::vector<int> cnt, aoff, act_e, act_o, act_n, pair_tok, posof;
     std::vector<uint8_t> tok_used;
     PadCnt qctr, guctr, dnctr, cbctr, fctr;  // unit counters, one cache line each
+    // ---- HY4_NUMA0_GB (two-node CPU experts): the hottest resident experts (by HY4_EXPERT_PROFILE decode count per byte) live in an
+    // arena range bound to NUMA node 0 and are computed first by threads pinned to HY4_NUMA0_CPUS; the rest live on node 1 (threads on
+    // HY4_NUMA1_CPUS). Each node drains its own unit counter, then helps the other node. The per-unit math and the per-column combine
+    // order do not depend on which thread computes a unit: results are bit-identical to the one-node pool.
+    size_t numa0_region = 0;                 // bytes at the start of the arena bound to node 0 (0 = off)
+    std::vector<int> numa0_cpus, numa1_cpus;
+    std::vector<uint8_t> tnode;              // node per pool thread
+    int nact0 = 0;                           // active experts [0, nact0) are node-0 experts (plan partitions them first)
+    PadCnt fctr0, fctr1;
     std::unique_ptr<PadCnt[]> gdone, dn_cc;  // flow scheduler: finished gate/up units per active expert, finished down units per column chunk
     int sched = 0;                           // 0 = barriered phases, 1 = gate/up -> down -> combine dataflow (STRATA_CPUEXP_SCHED)
     // ---- cold experts (set_cold_experts): body read from the file on demand; jobs touching them run in waves
@@ -1625,6 +1640,15 @@ struct CpuExperts::Impl {
         madvise(a, bytes, MADV_HUGEPAGE);
 #endif
         arena = a;
+#if defined(__linux__) && defined(SYS_mbind)
+        if (numa0_region > 0 && numa0_region <= bytes) {  // bind before the first touch (reader threads, mlock)
+            const unsigned long m0 = 1ul, m1 = 2ul;
+            const long r0 = syscall(SYS_mbind, (void*)a, numa0_region, 2 /*MPOL_BIND*/, &m0, 64ul, 0u);
+            const long r1 = (bytes > numa0_region) ? syscall(SYS_mbind, (void*)(a + numa0_region), bytes - numa0_region, 2, &m1, 64ul, 0u) : 0;
+            std::fprintf(stderr, "[cpuexp] numa: arena %.2f GB bound to node 0 (%s), %.2f GB to node 1 (%s)\n", numa0_region / 1e9,
+                         r0 == 0 ? "ok" : std::strerror(errno), (bytes - numa0_region) / 1e9, r1 == 0 ? "ok" : std::strerror(errno));
+        }
+#endif
         if (want_lock) locked = mlock(arena, bytes) == 0;  // best effort (RLIMIT_MEMLOCK)
 #endif
         return true;
@@ -1718,7 +1742,43 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
     // residency + arena layout
     recs.assign((size_t)nlayers * E, Rec());
     std::vector<uint64_t> slot(ndir, ~0ull);  // arena offset per directory entry
-    size_t cursor = 0;
+    // HY4_NUMA0_GB: pick the node-0 experts (resident ones, hottest decode count per byte first) before laying out the arena
+    std::vector<uint8_t> on0(ndir, 0);
+    size_t region0 = 0;
+    {
+        const char* g0 = std::getenv("HY4_NUMA0_GB");
+        const double cap_gb = g0 ? std::atof(g0) : 0.0;
+        if (cap_gb > 0.0) {
+            std::vector<double> dcount((size_t)nlayers * E, 0.0);
+            if (const char* pf = std::getenv("HY4_EXPERT_PROFILE")) {
+                if (std::FILE* f = std::fopen(pf, "r")) {
+                    char kind = 0; int L = 0, e = 0; double c = 0;
+                    while (std::fscanf(f, " %c %d %d %lf", &kind, &L, &e, &c) == 4)
+                        if (kind == 'D' && L >= 1 && L <= nlayers && e >= 0 && e < E) dcount[(size_t)(L - 1) * E + e] += c;
+                    std::fclose(f);
+                }
+            }
+            std::vector<std::pair<double, size_t>> cand;
+            for (size_t i = 0; i < ndir; ++i) {
+                const DirE& d = dir[i];
+                const int layer = (int)(i / E);
+                if (d.expert_id >= E) continue;
+                if (mask && !(layer < (int)mask->size() && d.expert_id < (*mask)[layer].size() && (*mask)[layer][d.expert_id])) continue;
+                cand.push_back({dcount[(size_t)layer * E + d.expert_id] / (double)std::max<uint32_t>(1u, d.body_bytes), i});
+            }
+            std::stable_sort(cand.begin(), cand.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+            const size_t cap = (size_t)(cap_gb * 1e9);
+            for (const auto& c : cand) {
+                const size_t b = ((size_t)dir[c.second].body_bytes + 4095) & ~(size_t)4095;
+                if (region0 + b > cap) continue;
+                on0[c.second] = 1;
+                region0 += b;
+            }
+            region0 = (region0 + (2u << 20) - 1) & ~(size_t)((2u << 20) - 1);  // node-1 range starts 2 MiB aligned
+            numa0_region = region0;
+        }
+    }
+    size_t cursor0 = 0, cursor = region0;
     for (size_t i = 0; i < ndir; ++i) {
         const DirE& d = dir[i];
         const int layer = (int)(i / E);
@@ -1730,8 +1790,13 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         if (!gsb || !dsb) { err = "unsupported expert code in directory"; return false; }
         if (d.dn_off != 3072u + 18432u * gsb || (uint64_t)d.dn_off + 9216ull * dsb > d.body_bytes) { err = "inconsistent expert body layout"; return false; }
         if ((s4_off + d.body_off) % 4096) { err = "expert body not 4 KiB aligned in file"; return false; }
-        slot[i] = cursor;
-        cursor += ((size_t)d.body_bytes + 4095) & ~(size_t)4095;
+        if (on0[i]) {
+            slot[i] = cursor0;
+            cursor0 += ((size_t)d.body_bytes + 4095) & ~(size_t)4095;
+        } else {
+            slot[i] = cursor;
+            cursor += ((size_t)d.body_bytes + 4095) & ~(size_t)4095;
+        }
         ++n_resident;
     }
     if (cursor == 0) cursor = 4096;
@@ -1784,6 +1849,7 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         const DirE& d = dir[i];
         Rec& r = recs[(size_t)(i / E) * E + d.expert_id];
         r.body = arena + slot[i];
+        r.node = (numa0_region > 0 && slot[i] < numa0_region) ? 0 : 1;
         r.dn_off = d.dn_off;
         r.body_bytes = d.body_bytes;
         r.gu = d.gu;
@@ -2085,6 +2151,37 @@ void CpuExperts::Impl::start_threads(int n) {
     const bool cg_constrained = (cg_cpus > 0.0 && cg_cpus < (double)host_cpus);
     // In a CFS-quota container (cgroup_cpus < host_cpus), rigid pinning hurts scheduling across unthrottled cores; skip unless explicitly enabled.
     if (pe ? (pe[0] != '0') : !cg_constrained) pins = pin_list(nth);
+    tnode.assign(nth, 1);
+    if (numa0_region > 0) {
+        // two-node pool: threads [0, n1) on node 1 (thread 0 keeps its cold/prefetch roles there), [n1, nth) on node 0
+        auto parse = [](const char* e, std::vector<int>& out) {
+            if (!e) return;
+            const char* q = e;
+            while (*q) {
+                char* end = nullptr;
+                long a = std::strtol(q, &end, 10);
+                if (end == q) break;
+                long b = a;
+                if (*end == '-') { q = end + 1; b = std::strtol(q, &end, 10); }
+                for (long c = a; c <= b; ++c) out.push_back((int)c);
+                q = (*end == ',') ? end + 1 : end;
+            }
+        };
+        numa0_cpus.clear(); numa1_cpus.clear();
+        parse(std::getenv("HY4_NUMA0_CPUS"), numa0_cpus);
+        parse(std::getenv("HY4_NUMA1_CPUS"), numa1_cpus);
+        const int n0 = std::max(1, std::min<int>(numa0_cpus.empty() ? nth / 2 : (int)numa0_cpus.size(), nth - 1));
+        const int n1 = nth - n0;
+        pins.assign(nth, CpuTarget{});
+        bool ok = !numa0_cpus.empty() && !numa1_cpus.empty();
+        for (int i = 0; i < nth && ok; ++i) {
+            if (i < n1) { pins[i].cpu = numa1_cpus[(size_t)i % numa1_cpus.size()]; tnode[i] = 1; }
+            else { pins[i].cpu = numa0_cpus[(size_t)(i - n1) % numa0_cpus.size()]; tnode[i] = 0; }
+        }
+        if (!ok) { pins.clear(); for (int i = n1; i < nth; ++i) tnode[i] = 0; }
+        std::fprintf(stderr, "[cpuexp] numa: %d threads on node 0 %s, %d on node 1 %s\n", n0, ok ? "(pinned)" : "(UNPINNED: set HY4_NUMA0_CPUS and HY4_NUMA1_CPUS)",
+                     n1, ok ? "(pinned)" : "");
+    }
     cnt.assign(E, 0);
     aoff.assign(E + 1, 0);
     act_e.assign(E, 0);
@@ -2200,6 +2297,19 @@ void CpuExperts::Impl::plan(const Job& J, int t0, int Tc) {
         off += cnt[e];
     }
     aoff[E] = off;
+    nact0 = 0;
+    if (numa0_region > 0) {
+        // node-0 experts first (stable): only the order of the active list changes; offsets / counts stay per expert
+        int w = 0;
+        std::vector<int> e2, o2, n2;
+        std::vector<const uint8_t*> b2;
+        e2.reserve(nact); o2.reserve(nact); n2.reserve(nact); b2.reserve(nact);
+        for (int pass = 0; pass < 2; ++pass)
+            for (int a = 0; a < nact; ++a)
+                if ((lr[act_e[a]].node == 0) == (pass == 0)) { e2.push_back(act_e[a]); o2.push_back(act_o[a]); n2.push_back(act_n[a]); b2.push_back(act_body[a]); if (pass == 0) ++w; }
+        for (int a = 0; a < nact; ++a) { act_e[a] = e2[a]; act_o[a] = o2[a]; act_n[a] = n2[a]; act_body[a] = b2[a]; }
+        nact0 = w;
+    }
     cold_job = false;
     if (cs) {
         // cold experts: wave 0 = resident experts + cold cache hits, then the cold misses in waves limited by the slot cache
@@ -2283,6 +2393,8 @@ void CpuExperts::Impl::plan(const Job& J, int t0, int Tc) {
     dnctr.v.store(0);
     cbctr.v.store(0);
     fctr.v.store(0);
+    fctr0.v.store(0);
+    fctr1.v.store(0);
     for (int a = 0; a < nact; ++a) gdone[a].v.store(0, std::memory_order_relaxed);
     for (int c = 0; c < NUNIT; ++c) dn_cc[c].v.store(0, std::memory_order_relaxed);
     st.bytes += bytes;
@@ -2453,6 +2565,34 @@ void CpuExperts::Impl::combine_cols(const Job& J, int t0, int Tc, int c) {
 void CpuExperts::Impl::flow_phase(int tid, const Job& J, int t0, int Tc) {
     if (nact == 0) {  // nothing to compute: still (over)write zout with zeros / leave it unchanged
         for (int c = tid; c < NUNIT; c += nth) combine_cols(J, t0, Tc, c);
+        return;
+    }
+    if (numa0_region > 0 && !cold_job) {
+        // per-node queues: drain this thread's node first, then help the other node (no deadlock: every gate/up unit of a queue is
+        // claimed before its first down unit, and gate/up units never wait)
+        auto run_node = [&](PadCnt& ctr, int a_lo, int a_hi) {
+            const int Gk = (a_hi - a_lo) * NUNIT, tot = 2 * Gk;
+            for (;;) {
+                const int u = ctr.v.fetch_add(1, std::memory_order_relaxed);
+                if (u >= tot) break;
+                if (u < Gk) {
+                    const int a = a_lo + u / NUNIT;
+                    gu_unit(tid, J, a, u % NUNIT);
+                    gdone[a].v.fetch_add(1, std::memory_order_release);
+                } else {
+                    const int v = u - Gk, a = a_lo + v / NUNIT, c = v % NUNIT;
+                    uint32_t spins = 0;
+                    while (gdone[a].v.load(std::memory_order_acquire) < NUNIT) {
+                        HY4_RELAX();
+                        if ((++spins & 0xFFFF) == 0) std::this_thread::yield();
+                    }
+                    dn_unit(tid, J, a, c);
+                    if (dn_cc[c].v.fetch_add(1, std::memory_order_acq_rel) == nact - 1) combine_cols(J, t0, Tc, c);
+                }
+            }
+        };
+        if (tnode[tid] == 0) { run_node(fctr0, 0, nact0); run_node(fctr1, nact0, nact); }
+        else { run_node(fctr1, nact0, nact); run_node(fctr0, 0, nact0); }
         return;
     }
     const int G = nact * NUNIT, total = 2 * G;
