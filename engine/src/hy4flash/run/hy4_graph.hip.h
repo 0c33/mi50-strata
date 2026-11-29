@@ -2787,7 +2787,13 @@ public:
                         if (vw.body) need.push_back({vw.body, e});
                     }
                 }
-                std::sort(need.begin(), need.end());  // sequential DDR5 address order + coalesced runs
+                // expert-rank order (= the one-node arena address order, so its runs still coalesce there): the batch membership, and so the
+                // accumulation order of the batch outputs, must not depend on where the CPU arena put a body (HY4_NUMA0_GB layout)
+                std::sort(need.begin(), need.end(), [&](const auto& a, const auto& b) {
+                    const int ra = (int)g.expert_rank.size() > ml * 512 + a.second ? g.expert_rank[ml * 512 + a.second] : a.second;
+                    const int rb = (int)g.expert_rank.size() > ml * 512 + b.second ? g.expert_rank[ml * 512 + b.second] : b.second;
+                    return ra != rb ? ra < rb : a.second < b.second;
+                });
                 std::vector<PfGroup> gbatches;
                 std::vector<std::vector<std::pair<int, size_t>>> batch_eo;
                 gbatches.emplace_back();
