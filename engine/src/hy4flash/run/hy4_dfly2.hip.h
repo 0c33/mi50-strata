@@ -407,11 +407,18 @@ __global__ void __launch_bounds__(1024) k_dfly_cand_argmax(const float* __restri
     }
 }
 
+// SlimSpec opt-in drafter head (INT8 sdot4 / low-rank factor scoring). Included
+// after k_dfly_cand_score because the fallback wrapper calls it. With
+// HY4_SLIMSPEC unset slim.mode is 0 and slimspec_cand_score() launches that
+// same kernel with the same arguments (default path stays byte-identical).
+#include "hy4_slimspec.hip.h"
+
 struct DFly2 {
     Runner& r;
     const Cfg& c;
     bool ok = false;
     int rv = 0;  // reduced-vocabulary chain: candidates per slot (0 = full lm_head per slot)
+    SlimSpec slim;  // opt-in INT8 sdot4 / low-rank drafter head; inert unless HY4_SLIMSPEC is set
     bool isolate = getenv("HY4_DRAFT_ISOLATE") != nullptr;  // debug: the drafter works on private copies of the target cache layers
     int skip = getenv("HY4_DRAFT_SKIP") ? atoi(getenv("HY4_DRAFT_SKIP")) : 0;  // debug bisect: 1 skip the 5 layers, 2 skip the base-logit pass, 4 skip the chain loop
     __half* shadow[5] = {};
@@ -481,6 +488,7 @@ struct DFly2 {
                 return false;
             }
         }
+        slim.init((int)r.c.vocab);  // opt-in only: no env => no work, no allocation, no log
         r.dfly_capture_alloc();
         const size_t B = DFLY_BMAX;
         H = al<float>(B * HID);
@@ -705,7 +713,7 @@ struct DFly2 {
                     hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
                                        wf(pf + "confidence_head.proj.bias"), hc_h, d_conf + j);
                     if (N > 0) {
-                        hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
+                        slimspec_cand_score(st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N, slim);
                         hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N, d_chain + j);
                     } else {
                         linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1);
@@ -824,7 +832,7 @@ struct DFly2 {
             hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
                                wf(pf + "confidence_head.proj.bias"), hc_h, d_conf + j);
             if (N > 0) {
-                hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
+                slimspec_cand_score(st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N, slim);
                 hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N, d_chain + j);
             } else {
                 linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1);
@@ -1069,7 +1077,7 @@ struct DFly2 {
                 r.lin(pf + "hidden_correction.down_proj.weight", act, Dn, 1);
                 hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
                                    wf(pf + "confidence_head.proj.bias"), hc_h, d_conf);
-                hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
+                slimspec_cand_score(st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N, slim);
                 HCK(cudaStreamEndCapture(st, &gr));
                 HCK(cudaGraphInstantiate(&dg_eval[j], gr, nullptr, nullptr, 0));
                 HCK(cudaGraphDestroy(gr));
@@ -1096,7 +1104,7 @@ struct DFly2 {
         hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
                            wf(pf + "confidence_head.proj.bias"), hc_h, d_conf);
         if (N > 0) {
-            hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
+            slimspec_cand_score(st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N, slim);
             HCK(hipMemcpyAsync(h_cscore, d_cscore, (size_t)N * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
