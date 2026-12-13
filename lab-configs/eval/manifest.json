@@ -1,0 +1,42 @@
+{
+ "purpose": "fixed teacher-forced evaluation text for Strata PPL (lab/STRATA-LAB.md Part 3)",
+ "src_commit": "0579a91a878950bd6ca23385cc4bf4e11675255e",
+ "generator": "lab/strata/make_eval.py",
+ "rule": "first <chars> characters of each listed file, in this order",
+ "chars": 25160,
+ "sha256": "5707ac033fbdfb5ff507236ac8df681e1293c64065c94c788d2be27d1c3eeb02",
+ "files": [
+  {
+   "path": "docs/DETAILS.md",
+   "chars": 3100
+  },
+  {
+   "path": "docs/AMD_HIP.md",
+   "chars": 3100
+  },
+  {
+   "path": "docs/BENCHMARK_PROTOCOL.md",
+   "chars": 3100
+  },
+  {
+   "path": "docs/QUANTS.md",
+   "chars": 3100
+  },
+  {
+   "path": "src/core/verify.cpp",
+   "chars": 3100
+  },
+  {
+   "path": "include/strata/core/verify.hpp",
+   "chars": 3100
+  },
+  {
+   "path": "src/kernels/cpu/native_expert.cpp",
+   "chars": 3100
+  },
+  {
+   "path": "src/program/generate.cpp",
+   "chars": 3100
+  }
+ ]
+}

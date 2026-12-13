@@ -274,11 +274,21 @@ __global__ void __launch_bounds__(256) gu_kernel(const unsigned long long* __res
             for (int i = 0; i < NB; ++i)
                 slice_dot<F, MAXT>(ra[i][0], ra[i][1], kq, sTab, sX + ((hb * NB + i) * 8 + kq) * 9, XB * 9, cn, acc);
         } else {
+            // pipelined: block i+1's words are loaded before block i's products, so the loads overlap the arithmetic
+            Raw r0 = F::load(row, 0, kq, 0);
+            Raw r1 = F::load(row, 0, kq, 1);
 #pragma unroll 2
             for (int i = 0; i < NB; ++i) {
-                const Raw r0 = F::load(row, i, kq, 0);
-                const Raw r1 = F::load(row, i, kq, 1);
+                Raw n0, n1;
+                if (i + 1 < NB) {
+                    n0 = F::load(row, i + 1, kq, 0);
+                    n1 = F::load(row, i + 1, kq, 1);
+                }
                 slice_dot<F, MAXT>(r0, r1, kq, sTab, sX + (i * 8 + kq) * 9, XB * 9, cn, acc);
+                if (i + 1 < NB) {
+                    r0 = n0;
+                    r1 = n1;
+                }
             }
         }
 #pragma unroll
@@ -316,12 +326,21 @@ __global__ void __launch_bounds__(256) down_kernel(const unsigned long long* __r
         float acc[MAXT];
 #pragma unroll
         for (int j = 0; j < MAXT; ++j) acc[j] = 0.0f;
+        // pipelined: slice s+4's words are loaded before slice s's products, so the loads overlap the arithmetic
+        Raw r0 = F::load(row, l / SPB, l % SPB, 0);
+        Raw r1 = F::load(row, l / SPB, l % SPB, 1);
 #pragma unroll
         for (int k = 0; k < HB / 4; ++k) {      // 5 slices per lane: l, l + 4, ...
             const int s = 4 * k + l;
-            const Raw r0 = F::load(row, s / SPB, s % SPB, 0);
-            const Raw r1 = F::load(row, s / SPB, s % SPB, 1);
-            slice_dot<F, MAXT>(r0, r1, s % SPB, nullptr, sH + s * 9, HB * 9, cn, acc);
+            if (k + 1 < HB / 4) {               // the next slice of this lane is s + 4
+                const Raw n0 = F::load(row, (s + 4) / SPB, (s + 4) % SPB, 0);
+                const Raw n1 = F::load(row, (s + 4) / SPB, (s + 4) % SPB, 1);
+                slice_dot<F, MAXT>(r0, r1, s % SPB, nullptr, sH + s * 9, HB * 9, cn, acc);
+                r0 = n0;
+                r1 = n1;
+            } else {
+                slice_dot<F, MAXT>(r0, r1, s % SPB, nullptr, sH + s * 9, HB * 9, cn, acc);
+            }
         }
 #pragma unroll
         for (int j = 0; j < MAXT; ++j) {

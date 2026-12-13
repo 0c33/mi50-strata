@@ -1,6 +1,9 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/core/geometry.hpp"
+#if defined(STRATA_HIP_GFX906)
+#include "gdn_window_state_gfx906.hip.h"   // engine/src/kernels/cuda (on the include path in the gfx906 HIP build)
+#endif
 
 #include <cuda_runtime.h>
 
@@ -182,5 +185,66 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
                               int h_v, void* stream) {
     step_norm<true>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, stream);
 }
+
+#if defined(STRATA_HIP_GFX906)
+// ---- Opt-in window-resident GDN state path (see fused_gdn.hpp) ---------------------------------------------
+bool gdn_window_state_enabled() {
+    static const bool on = []() -> bool {
+        const char* v = std::getenv("STRATA_GDN_WINDOW_STATE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+namespace {
+
+template <bool FP16_STATE, bool WRITE_BACK, bool WITH_OUTPUT>
+void launch_window_state(const float* h, int conv_channels, const float* gate, const float* beta, const float* z,
+                         const float* gamma, float eps, float* state, float* y, int h_v, int h_k, int n_tok,
+                         void* stream) {
+    gdn_ws::gdn_window_state_wave64_kernel<S, 8, FP16_STATE, WRITE_BACK, WITH_OUTPUT>
+        <<<dim3((unsigned) h_v), S * 4, 0, (cudaStream_t) stream>>>(h, gate, beta, z, gamma, state, y, n_tok, h_v, h_k,
+                                                                    conv_channels, eps);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "gdn_window_state: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+[[noreturn]] void bad_window_state_args() {
+    std::fprintf(stderr, "gdn_window_state: invalid arguments\n");
+    std::exit(1);
+}
+
+}  // namespace
+
+void gdn_window_state_verify(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                             const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                             void* stream, bool fp16_state) {
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || n_tok < 1 || n_tok > 8 || h_k != 16 || h_v != 48 ||
+        conv_channels < (2 * h_k + h_v) * S)
+        bad_window_state_args();
+    if (fp16_state)
+        launch_window_state<true, false, true>(h, conv_channels, gate, beta, z, gamma, eps, state, y, h_v, h_k, n_tok,
+                                               stream);
+    else
+        launch_window_state<false, false, true>(h, conv_channels, gate, beta, z, gamma, eps, state, y, h_v, h_k, n_tok,
+                                                stream);
+}
+
+void gdn_window_state_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                             int h_k, int h_v, int n_tok, void* stream, bool fp16_state) {
+    if (!state || !h || !gate || !beta || n_tok < 1 || n_tok > 8 || h_k != 16 || h_v != 48 ||
+        conv_channels < (2 * h_k + h_v) * S)
+        bad_window_state_args();
+    if (fp16_state)
+        launch_window_state<true, true, false>(h, conv_channels, gate, beta, nullptr, nullptr, 0.0f, state, nullptr,
+                                               h_v, h_k, n_tok, stream);
+    else
+        launch_window_state<false, true, false>(h, conv_channels, gate, beta, nullptr, nullptr, 0.0f, state, nullptr,
+                                                h_v, h_k, n_tok, stream);
+}
+#endif  // STRATA_HIP_GFX906
 
 }  // namespace strata::kernels

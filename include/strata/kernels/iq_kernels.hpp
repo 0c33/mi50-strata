@@ -86,6 +86,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// Opt-in EXPERIMENTAL gfx906 wave64 / DPP variant of the VRAM-hit expert kernels (uint4 code loads,
+/// DPP reductions, sdot4 arithmetic), in engine/src/kernels/cuda/expert_wave64_gfx906.hip.h.  Switched
+/// at run time by STRATA_EXPERT_WAVE64=1 (read once, gfx906 builds only): when set,
+/// native_expert_grouped routes the VRAM-hit expert call here; otherwise the stock path is untouched.
+/// Same arguments and scratch layout as native_expert_grouped plus `phase` (0 all, 1 gu+swiglu+q8_1,
+/// 2 down, 3 gu only).  Returns false when the experimental kernels do not cover the layout, so
+/// native_expert_grouped falls back to the stock path.
+#if defined(STRATA_HIP_GFX906)
+bool native_expert_wave64_enabled() noexcept;
+bool native_expert_grouped_wave64(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                  const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                                  void* scratch, float* out, void* stream, int64_t grid_groups, int phase);
+#endif
 /// true: `native_expert_grouped`'s launches before the group stride (STRATA_GROUPED_V1=1 at startup) - a block row
 /// per possible group, SwiGLU and the q8_1 quantization as two kernels over all cap_entries.  Bitwise the same results
 /// (native_grouped_parity checks it); kept for A/B timing.  Set before graph capture; captured graphs keep theirs.

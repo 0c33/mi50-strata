@@ -13,6 +13,12 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
 #include "strata/kernels/pdl.hpp"
+#if defined(STRATA_HIP_GFX906)
+#include "gdn_verify_fused_gfx906.hip.h"   // engine/src/kernels/cuda (gfx906-only, engine/ on the include path below)
+#include "head_window_gfx906.hip.h"        // opt-in window-batched canonical lm_head (same engine/ include path)
+#include "strata/kernels/fused_gdn.hpp"    // opt-in gdn_window_state_verify / gdn_window_state_enabled (STRATA_GDN_WINDOW_STATE)
+#include <string>
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1331,6 +1337,120 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     check("gdn_step_norm_multi");
 }
+
+#if defined(STRATA_HIP_GFX906)
+void gdn_verify_fused_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                            void* stream) {
+    // The kernel's buffers are the solo path's: h [W][C] q|k|v, gate/beta [W][HV], z/y [W][HV*S], and state
+    // [S][HV][S] with the layer offset already supplied by the caller.  No scratch, no keep and no q8_1 output;
+    // write_back = false, so an opt-in verify leaves the recurrent state exactly as gdn_step_norm_multi does.
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || n_tok < 1 || n_tok > 8 || h_k != 16 || h_v != 48) {
+        std::fprintf(stderr, "gdn_verify_fused_multi: invalid arguments\n");
+        std::exit(1);
+    }
+    // STRATA_GDN_WINDOW_STATE=1: the opt-in window-resident path (same buffers, same arithmetic, no state write).
+    // gdn_window_state_enabled() reads the env once; the extra C guard keeps the deployed path byte-identical for
+    // any input this wrapper accepts but the new kernel's layout check would reject.  The new wrapper does its own
+    // cudaGetLastError()/exit, so no second check() is needed here.
+    if (strata::kernels::gdn_window_state_enabled() && conv_channels >= (2 * h_k + h_v) * S) {
+        strata::kernels::gdn_window_state_verify(state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok,
+                                                 stream, /*fp16_state=*/false);
+        return;
+    }
+    gdn_verify_fused_wave64_kernel<128, 8><<<dim3((unsigned) h_v), 512, 0, (cudaStream_t) stream>>>(
+        h, gate, beta, z, gamma, state, y, nullptr, n_tok, h_v, h_k, conv_channels, eps, false);
+    check("gdn_verify_fused_multi");
+}
+
+// ---- OPT-IN window-batched canonical lm_head (STRATA_HEAD_WINDOW_BATCH=1) ------------------------------------
+// The Q8_K staging buffer is the only extra memory the path needs.  It is allocated in head_window_batch_init,
+// which the verifier calls from its HOST init(), i.e. once before any graph capture.  Nothing below allocates,
+// synchronises or mallocs, so the head call itself is capture-safe.
+namespace {
+constexpr int kHeadQ8KBlockBytes = 292;
+constexpr int kHeadQ8KBlockElems = 256;
+struct HeadWindowScratch {
+    void* p = nullptr;
+    size_t bytes = 0;
+};
+HeadWindowScratch s_head_q8k[16];
+}  // namespace
+
+static size_t head_window_q8k_bytes(int n_in, int max_tok) {
+    if (n_in <= 0 || max_tok <= 0 || n_in % kHeadQ8KBlockElems != 0) return 0;
+    return (size_t) max_tok * (size_t) (n_in / kHeadQ8KBlockElems) * (size_t) kHeadQ8KBlockBytes;
+}
+
+bool head_window_batch_init(int n_in, int max_tok, int device, std::string& err) {
+    if (device < 0 || device >= (int) (sizeof(s_head_q8k) / sizeof(s_head_q8k[0]))) {
+        err = "head window batch: invalid device";
+        return false;
+    }
+    // A mixer chunk is at most kFusedGrMaxT = 8 tokens, even when this verifier's own max_t is smaller.
+    const size_t need = head_window_q8k_bytes(n_in, max_tok < 8 ? 8 : max_tok);
+    if (need == 0) {
+        err = "head window batch: n_in must be a positive multiple of 256";
+        return false;
+    }
+    HeadWindowScratch& slot = s_head_q8k[device];
+    if (slot.p != nullptr && slot.bytes >= need) return true;
+
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (prev != device) cudaSetDevice(device);
+    void* p = nullptr;
+    const cudaError_t e = cudaMalloc(&p, need);
+    if (prev != device) cudaSetDevice(prev);
+    if (e != cudaSuccess) {
+        err = std::string("head window batch: cudaMalloc: ") + cudaGetErrorString(e);
+        return false;
+    }
+    // An older, smaller buffer may still be referenced by another verifier's captured graph on this device:
+    // keep it alive rather than freeing a pointer a graph could replay.  The buffer is ~23 KB.
+    slot.p = p;
+    slot.bytes = need;
+    return true;
+}
+
+void* head_window_batch_scratch(int device) {
+    if (device < 0 || device >= (int) (sizeof(s_head_q8k) / sizeof(s_head_q8k[0]))) return nullptr;
+    return s_head_q8k[device].p;
+}
+
+bool head_window_batch_gfx906(const uint8_t* xq8k, const uint8_t* codes, const float* scales,
+                              const float* offset, float* logits, int n_tok, int n_in, int n_out,
+                              int code_bits, int code_bias, int group_elems, bool iq4nl, bool has_offset,
+                              void* stream) {
+    if (xq8k == nullptr || codes == nullptr || scales == nullptr || logits == nullptr || stream == nullptr ||
+        n_tok < 1 || n_tok > 8 || n_in <= 0 || n_in % 256 != 0 || n_out <= 0 ||
+        n_in % 16 != 0 || group_elems < 16 || (group_elems & (group_elems - 1)) != 0 ||
+        n_in % group_elems != 0 || (has_offset && offset == nullptr) ||
+        (code_bits != 2 && code_bits != 4 && code_bits != 8)) {
+        return false;   // unsupported form: the caller keeps gemv_quantized
+    }
+    int group_shift = 0;
+    for (int g = group_elems; g > 1; g >>= 1) ++group_shift;
+    const int x_stride = (n_in / kHeadQ8KBlockElems) * kHeadQ8KBlockBytes;
+
+    using namespace head_window_906;
+#define HEAD_WINDOW_CASE(BITS, IQ, OF)                                                                        \
+    if (code_bits == (BITS) && iq4nl == (IQ) && has_offset == (OF)) {                                        \
+        launch_head_window<BITS, IQ, OF>(xq8k, codes, scales, offset, logits, n_tok, n_in, n_out,             \
+                                         code_bias, group_shift, x_stride, stream);                            \
+        check("head_window_batch_gfx906");                                                                    \
+        return true;                                                                                          \
+    }
+    HEAD_WINDOW_CASE(8, false, false)   // the production artifact: S8 affine, bias -32, group 16
+    HEAD_WINDOW_CASE(8, false, true)
+    HEAD_WINDOW_CASE(4, false, false)
+    HEAD_WINDOW_CASE(4, true, false)
+    HEAD_WINDOW_CASE(4, false, true)
+    HEAD_WINDOW_CASE(2, false, false)
+#undef HEAD_WINDOW_CASE
+    return false;
+}
+#endif
 
 namespace {
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {

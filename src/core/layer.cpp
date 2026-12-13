@@ -25,6 +25,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/loop_adapter.hpp"   // opt-in trained loop adapter
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_flash_attn.hpp"
@@ -47,6 +48,94 @@
 #endif
 #include <memory>
 #include <vector>
+#if defined(STRATA_HIP_GFX906)
+#include <unordered_map>
+// engine/src/kernels/cuda is on the gfx906 build's include path (head_vocab_split_gfx906.hip.h uses it).
+// Include OUTSIDE strata::core: the header opens its own strata::kernels::kvs906 namespace.
+#include "kv_sink_precision_gfx906.hip.h"
+
+namespace strata::kernels {
+// Host-side weak fallbacks: the real KV-sink launchers live in HIP TUs.
+#if defined(STRATA_HIP_GFX906)
+namespace kvs906 {
+__attribute__((weak)) inline void kvs_rebuild_overlay(const KvHostPools&, const int32_t*, const KvSinkLayout&, void*) {}
+__attribute__((weak)) inline void kvs_append_sink_step(const KvHostPools&, const int32_t*, const int32_t*, const float*, const float*, const KvSinkLayout&, void*) {}
+__attribute__((weak)) inline void kvs_gather_sink_step(const KvHostPools&, const int32_t*, const int32_t*, const int32_t*, int64_t, const KvSinkLayout&, uint16_t*, uint16_t*, void*) {}
+}  // namespace kvs906
+#endif
+namespace {
+bool sink_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KV_SINK_PRECISION");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+struct SinkReg {
+    KvSinkView view;
+    bool rebuild = false;
+    int64_t last_nkv = -1;
+};
+std::unordered_map<const void*, SinkReg>& sink_registry() {
+    static std::unordered_map<const void*, SinkReg> r;
+    return r;
+}
+}  // namespace
+
+bool kv_sink_precision_enabled() { return sink_switch(); }
+
+uint64_t kv_sink_overlay_bytes(const QsaShapes& s, int sink_n, int recent_n) {
+    const uint64_t row = (uint64_t) s.head_dim * 2;   // K and V, fp16
+    return (uint64_t) (sink_n + recent_n) * s.n_head_kv * row * 2 + 64;
+}
+
+void kv_sink_register(const void* page_table, const KvSinkView& v, bool rebuild) {
+    if (page_table == nullptr) return;
+    auto& r = sink_registry();
+    SinkReg& e = r[page_table];
+    e.view = v;
+    e.rebuild = rebuild;
+}
+void kv_sink_unregister(const void* page_table) {
+    if (page_table != nullptr) sink_registry().erase(page_table);
+}
+void kv_sink_mark_rebuild(const void* page_table) {
+    if (page_table != nullptr) {
+        auto& r = sink_registry();
+        const auto it = r.find(page_table);
+        if (it != r.end()) it->second.rebuild = true;
+    }
+}
+
+const KvSinkView* kv_sink_view_for(const void* page_table) {
+    if (!sink_switch() || page_table == nullptr) return nullptr;
+    auto& r = sink_registry();
+    const auto it = r.find(page_table);
+    return it == r.end() ? nullptr : &it->second.view;
+}
+
+bool kv_sink_overlay_stale(const void* page_table, int64_t n_kv) {
+    if (page_table == nullptr) return false;
+    auto& r = sink_registry();
+    const auto it = r.find(page_table);
+    if (it == r.end()) return false;
+    SinkReg& e = it->second;
+    const bool stale = e.last_nkv >= 0 && (n_kv < e.last_nkv || n_kv > e.last_nkv + 64);
+    e.last_nkv = n_kv;
+    return stale;
+}
+
+bool kv_sink_take_rebuild(const void* page_table) {
+    if (page_table == nullptr) return false;
+    auto& r = sink_registry();
+    const auto it = r.find(page_table);
+    if (it == r.end() || !it->second.rebuild) return false;
+    it->second.rebuild = false;
+    return true;
+}
+}  // namespace strata::kernels
+#endif  // STRATA_HIP_GFX906
+
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
@@ -274,6 +363,7 @@ st_begin(layer, 8, stream);
     st_end(layer, 8, stream);
 // ---- 2. qkv = wqkv @ x, with the activation THIS layer's `attn_qkv` asks for
 st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;    st_end(layer, 9, stream);
+if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.linear_attn.in_proj_qkv", mixed, b.qkv, g.n_embd, C, 1, stream, err)) return false;
 // ---- 3. conv, then SiLU on the WHOLE conv output - before the q|k|v split, which is what
 //         `ref/gdn.py` L262 says and what makes the split a reshape rather than a copy.
 st_begin(layer, 10, stream);
@@ -332,6 +422,8 @@ st_begin(layer, 12, stream);
     {
     project_bf16(mixed, b.x_bf16, (const uint16_t*) w_alpha->data, b.alpha, g.n_embd, g.ssm_v_heads, true, stream);
     project_bf16(mixed, b.x_bf16, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, true, stream);
+    if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.linear_attn.in_proj_a", mixed, b.alpha, g.n_embd, g.ssm_v_heads, 1, stream, err)) return false;
+    if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.linear_attn.in_proj_b", mixed, b.beta, g.n_embd, g.ssm_v_heads, 1, stream, err)) return false;
     }
     }
     if (!fused_pre) try {
@@ -361,6 +453,7 @@ st_begin(layer, 12, stream);
 // qkv's native quantize of `mixed` is still in the shared q8_1 scratch: nothing native ran in between.
 if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
+if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.linear_attn.in_proj_z", mixed, b.z, g.n_embd, g.ssm_value_dim, 1, stream, err)) return false;
 try {
     if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
@@ -380,7 +473,8 @@ st_begin(layer, 15, stream);
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
     }
-    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
+    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd, v.name("ssm_out.weight"), stream, err, b.y)) return false;
+if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.linear_attn.out_proj", b.y, out, g.ssm_value_dim, g.n_embd, 1, stream, err)) return false;    st_end(layer, 15, stream);    return true;}
 // ================================ the MoE block ================================
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
 // x_bf16
@@ -415,6 +509,7 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 //      `bf16_gemv_split` exists for precisely this case; its own header says so.  Measured here:
 //      LEDGER L41 -> L42.
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
+if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.mlp.gate", x, b.logits, g.n_embd, g.n_expert, 1, stream, err)) return false;
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
 if (native_router_enabled() && g.n_expert == 512 && k == 10) {
@@ -754,6 +849,13 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
+#if defined(STRATA_HIP_GFX906)
+inline bool kv_sink_on() { return strata::kernels::kv_sink_precision_enabled(); }
+inline strata::kernels::kvs906::KvSinkLayout kv_sink_layout(const QsaShapes& s) {
+    return strata::kernels::kvs906::kvs_make_layout(
+        s, strata::kernels::kKvSinkCells, strata::kernels::kKvSinkRecent);
+}
+#endif
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
@@ -789,9 +891,17 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    if (!(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
-        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
+    if (!(g_kv_elastic && p.mode == 0)) {  // the elastic K/V's pools are in their own VMM range
+        const bool sink = false
+#if defined(STRATA_HIP_GFX906)
+            || (kv_sink_on() && ring_cells <= 0)
+#endif
+            ;
+        // Sink mode's middle runs are byte-identical to K8V4's: the same hybrid sizing, streaming,
+        // block movers and conversation snapshots apply without any change to those files.
+        n += kv_pool_bytes(s, p.slots, (g_kv_hybrid && ring_cells <= 0) || sink,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+    }
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -814,7 +924,18 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_q4 = g_kv_q4;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
     // mtp.cpp). A streamed one keeps its host copy in the same three runs (kv_stream.cu, kKvHybrid).
-    if (g_kv_hybrid && ring_cells <= 0) {
+    const bool sink_state = false
+#if defined(STRATA_HIP_GFX906)
+        || (kv_sink_on() && ring_cells <= 0)
+#endif
+        ;
+    if (sink_state && p.mode != 1) {
+        // The overlay lives in the pinned host copy; without KV streaming there is none.  The
+        // production/lab configs set --kv-resident, so this only rejects a misconfigured opt-in.
+        std::fprintf(stderr, "strata: STRATA_KV_SINK_PRECISION needs --kv-resident (streamed KV)\n");
+        return 0;
+    }
+    if ((g_kv_hybrid || sink_state) && ring_cells <= 0) {
         st.kv_hybrid = true;
         st.kv_int8 = false;
         st.kv_q4 = false;
@@ -918,7 +1039,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host = strata::kernels::KvHostPools{};
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        // Sink mode keeps the fp16 overlay in the SAME pinned block as the host's middle runs.
+        const uint64_t overlay_bytes = sink_state ? strata::kernels::kv_sink_overlay_bytes(s) : 0;
+        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) +
+                               4 * 256 + overlay_bytes;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         if ((h = kv_host_alloc(bytes)) == nullptr ||
@@ -947,6 +1071,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else {
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+        }
+        if (sink_state) {
+            const auto L = kv_sink_layout(s);
+            const uint64_t sink_rows = (uint64_t) L.sink_n * L.n_head_kv * L.head_dim;
+            const uint64_t ring_rows = (uint64_t) L.recent_n * L.n_head_kv * L.head_dim;
+            st.host.sink_k = hc.take<uint16_t>(sink_rows);
+            st.host.sink_v = hc.take<uint16_t>(sink_rows);
+            st.host.ring_k = hc.take<uint16_t>(ring_rows);
+            st.host.ring_v = hc.take<uint16_t>(ring_rows);
+            strata::kernels::KvSinkView view;
+            view.sink_k = st.host.sink_k; view.sink_v = st.host.sink_v;
+            view.ring_k = st.host.ring_k; view.ring_v = st.host.ring_v;
+            view.sink_n = L.sink_n; view.recent_n = L.recent_n;
+            strata::kernels::kv_sink_register(st.page_table, view, true);
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
@@ -1000,6 +1138,18 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
     }
+    if (st.host.sink_k != nullptr) {
+        const auto L = kv_sink_layout(s);
+        const size_t sink_rows = (size_t) L.sink_n * L.n_head_kv * L.head_dim;
+        const size_t ring_rows = (size_t) L.recent_n * L.n_head_kv * L.head_dim;
+        cudaMemsetAsync(st.host.sink_k, 0, sink_rows * 2, cs);
+        cudaMemsetAsync(st.host.sink_v, 0, sink_rows * 2, cs);
+        cudaMemsetAsync(st.host.ring_k, 0, ring_rows * 2, cs);
+        cudaMemsetAsync(st.host.ring_v, 0, ring_rows * 2, cs);
+#if defined(STRATA_HIP_GFX906)
+        strata::kernels::kv_sink_mark_rebuild(st.page_table);
+#endif
+    }
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
@@ -1021,6 +1171,16 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    // The overlay is rebuilt once after a prompt / parked resume (n_kv jump or rewind) from the
+    // authoritative middle runs - the bytes conversation snapshots also hold - before any reader
+    // names a cell.  Incremental decode appends keep it current afterwards.
+    if (st.host.sink_k != nullptr && st.host_step != nullptr &&
+        strata::kernels::kv_sink_overlay_stale(st.page_table, st.host_step[strata::kernels::kStepNKv]))
+        strata::kernels::kv_sink_mark_rebuild(st.page_table);
+    if (st.host.sink_k != nullptr && strata::kernels::kv_sink_take_rebuild(st.page_table))
+        strata::kernels::kvs906::kvs_rebuild_overlay(st.host, st.step, kv_sink_layout(qsa_shapes(g)), stream);
+#endif
     if (st.kv_mode != 1) return;
     strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
@@ -1212,12 +1372,24 @@ SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"
 // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
 // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
 if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
+    if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.self_attn.k_proj", x, b.kcur, g.n_embd, g.n_head_kv * g.head_dim, 1, stream, err)) return false;
+    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
+    if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.self_attn.v_proj", x, b.vcur, g.n_embd, g.n_head_kv * g.head_dim, 1, stream, err)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
+#if defined(STRATA_HIP_GFX906)
+if (st.host.sink_k != nullptr) {
+    // Sink-protected precision: Q8_0 K + Q4_0 V middle (kKvHybrid layout, so snapshots/streaming are
+    // unchanged) plus the exact fp16 sink/recent overlay.  V gets the same Hadamard rotation K8V4
+    // applies, because the hybrid output path rotates the attention result back; K and q stay raw.
+    strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
+    strata::kernels::kvs906::kvs_append_sink_step(st.host, st.page_table, st.step, b.kcur, b.vcur,
+                                                   kv_sink_layout(s), stream);
+} else
+#endif
 if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
@@ -1252,6 +1424,7 @@ if (st.kv_q4) {
 // S4 code plane with a Q8_0 activation.  Both are "a quantized activation", both produce a plausible
 // vector, and the difference is 0.6-1.4%.
 if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
+if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.self_attn.q_proj", x, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim, 1, stream, err)) return false;
 // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
 // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
 // case A) and needs no kernel.
@@ -1275,10 +1448,16 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
-    if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
+    if (g_fast_attn && !native_flash_attn_short && dump == nullptr && st.host.sink_k == nullptr) {
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
         strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
     } else {
+#if defined(STRATA_HIP_GFX906)
+    if (st.host.sink_k != nullptr) {
+        strata::kernels::kvs906::kvs_gather_sink_step(st.host, st.page_table, b.ids, st.step, cap,
+                                                      kv_sink_layout(s), b.k_scratch, b.v_scratch, stream);
+    } else
+#endif
     if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,
                           b.k_scratch, b.k_scratch, stream);
@@ -1316,6 +1495,7 @@ try {
     if (w_attno->native_data) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
         g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
+    if (!strata::kernels::fn_adapter_lora(layer, -1, -1, "layer.self_attn.o_proj", b.attn32, out, g.n_head * g.head_dim, g.n_embd, 1, stream, err)) return false;
 } else {
     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
@@ -1409,6 +1589,117 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
     return true;
 }
 
+// ---- opt-in 2-GPU vocab-parallel lm_head (gfx906 only) ---------------------------------------------
+// STRATA_HEAD_VOCAB_SPLIT=1: split output.weight's vocab rows 50/50 across dev0 (the session card)
+// and dev1.  Everything below is inert unless the env var is set AND head_vocab_split_init has been
+// called; the default path at the bottom of lm_head is the original, byte-identical code.
+}  // namespace core -- include declares strata::head_vocab_split and strata::core::head_vocab_split_init
+#include "head_vocab_split_gfx906.hip.h"   // engine/src/kernels/cuda, on the gfx906 include path
+#if defined(STRATA_HIP_GFX906)
+// Weak fallback: the real orchestrator is the strong definition in the HIP translation unit that
+// includes engine/src/kernels/cuda/head_vocab_split_gfx906.hip.h (one .cu is enough; the existing
+// engine/ hip.h headers follow this pattern).  If that wiring is missing the build still links and
+// the opt-in gate below fails loudly instead of silently running the single-card path.
+extern "C" __attribute__((weak)) bool strata_head_vocab_split_run(
+    const strata::head_vocab_split::State&, const unsigned char*, const float*, const float*,
+    const unsigned char*, float*, int, int, int, int, int, int, int, void*, std::string& err) {
+    err = "strata_head_vocab_split_run: no HIP translation unit includes head_vocab_split_gfx906.hip.h";
+    return false;
+}
+#endif
+namespace strata { namespace core {  // reopen the enclosing namespaces (the include declared its own)
+namespace {
+strata::head_vocab_split::State g_head_vocab_split;
+
+bool head_vocab_split_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HEAD_VOCAB_SPLIT");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+}  // namespace
+
+// One-shot setup.  Called once by session setup (outside this file) with dev1's RESIDENT upper half
+// of output.weight's S-form planes: codes1/scales1/offset1 point into dev1's own VRAM at row
+// n_vocab/2 of that tensor.  Allocates the pinned exchange and dev1 scratch here, never in the hot
+// path.  Returns false with err on any failure, leaving no partially initialised state behind.
+bool head_vocab_split_init(int dev0, int dev1, const void* codes1, const void* scales1,
+                           const void* offset1, int n_embd, int n_vocab, int topk, std::string& err) {
+    using namespace strata::head_vocab_split;
+    if (g_head_vocab_split.ready) { err = "head split: already initialised"; return false; }
+    if (dev0 < 0 || dev1 < 0 || dev0 == dev1) { err = "head split: need two distinct cards"; return false; }
+    if (n_embd <= 0 || n_embd % kQ8KElems != 0) { err = "head split: n_embd is not a multiple of 256"; return false; }
+    if (n_vocab <= 1 || n_vocab % 2 != 0) { err = "head split: vocab width must be even and > 1"; return false; }
+    if (topk <= 0 || topk > kTopKCap) { err = "head split: topk is outside 1..kTopKCap"; return false; }
+    if (!codes1 || !scales1) { err = "head split: dev1 weight halves are missing"; return false; }
+    int can0 = 0, can1 = 0, orig = 0;
+    if (cudaGetDevice(&orig) != cudaSuccess) { err = "head split: cudaGetDevice failed"; return false; }
+    if (cudaDeviceCanAccessPeer(&can0, dev0, dev1) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&can1, dev1, dev0) != cudaSuccess || !can0 || !can1) {
+        err = "head split: peer access is unavailable between the two cards";
+        return false;
+    }
+    State s;
+    s.dev0 = dev0; s.dev1 = dev1; s.n_embd = n_embd; s.n_vocab = n_vocab; s.topk = topk;
+    s.codes1 = (const uint8_t*) codes1;
+    s.scales1 = (const float*) scales1;
+    s.offset1 = (const float*) offset1;
+    s.hidden_bytes = (size_t) (n_embd / kQ8KElems) * kQ8KBytes;
+
+    const size_t a = 16;   // every region is 16-B aligned inside the one mapped allocation
+    auto align16 = [a](size_t n) { return (n + a - 1) & ~(a - 1); };
+    const size_t off_logits = 0;
+    const size_t off_val = align16(off_logits + (size_t) n_vocab * sizeof(float));
+    const size_t off_idx = align16(off_val + (size_t) kTopKCap * sizeof(float));
+    const size_t off_done = align16(off_idx + (size_t) kTopKCap * sizeof(int32_t));
+    const size_t bytes = align16(off_done + 2 * sizeof(uint32_t));
+
+    void* host = nullptr;
+    cudaError_t e = cudaHostAlloc(&host, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+    if (e != cudaSuccess) { err = "head split: pinned exchange allocation: " + std::string(cudaGetErrorString(e)); return false; }
+    void *d0 = nullptr, *d1 = nullptr;
+    e = cudaSetDevice(dev0);
+    if (e == cudaSuccess) e = cudaHostGetDevicePointer(&d0, host, 0);
+    if (e == cudaSuccess) {
+        e = cudaDeviceEnablePeerAccess(dev1, 0);
+        if (e == cudaErrorPeerAccessAlreadyEnabled) e = cudaSuccess;
+    }
+    if (e != cudaSuccess) {
+        if (host) (void) cudaFreeHost(host);
+        err = "head split: dev0 mapped pointer / peer access: " + std::string(cudaGetErrorString(e));
+        (void) cudaSetDevice(orig); return false;
+    }
+    e = cudaSetDevice(dev1);
+    if (e == cudaSuccess) e = cudaHostGetDevicePointer(&d1, host, 0);
+    if (e == cudaSuccess) {
+        e = cudaDeviceEnablePeerAccess(dev0, 0);
+        if (e == cudaErrorPeerAccessAlreadyEnabled) e = cudaSuccess;
+    }
+    if (e != cudaSuccess) {
+        if (host) (void) cudaFreeHost(host);
+        err = "head split: dev1 mapped pointer / peer access: " + std::string(cudaGetErrorString(e));
+        (void) cudaSetDevice(orig); return false;
+    }
+    e = cudaMalloc(&s.hidden1, s.hidden_bytes);
+    if (e != cudaSuccess) { cudaFreeHost(host); err = "head split: dev1 hidden scratch: " + std::string(cudaGetErrorString(e)); cudaSetDevice(orig); return false; }
+    e = cudaStreamCreateWithFlags((cudaStream_t*) &s.stream1, cudaStreamNonBlocking);
+    if (e != cudaSuccess) { cudaFree(s.hidden1); cudaFreeHost(host); err = "head split: dev1 stream: " + std::string(cudaGetErrorString(e)); cudaSetDevice(orig); return false; }
+
+    s.ex.logits_h = (float*) ((uint8_t*) host + off_logits);
+    s.ex.topk_val_h = (float*) ((uint8_t*) host + off_val);
+    s.ex.topk_idx_h = (int32_t*) ((uint8_t*) host + off_idx);
+    s.ex.done_h = (volatile uint32_t*) ((uint8_t*) host + off_done);
+    s.ex.logits_d0 = (float*) ((uint8_t*) d0 + off_logits);
+    s.ex.logits_d1 = (float*) ((uint8_t*) d1 + off_logits);
+    s.ex.bytes = bytes;
+    std::memset(host, 0, bytes);
+    s.ready = true;
+    g_head_vocab_split = s;
+    cudaSetDevice(orig);
+    return true;
+}
+
 bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
              float* logits, void* stream, std::string& err) {
     const WeightRef* wo = tables.find("output.weight");
@@ -1423,6 +1714,29 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
     }
     if (!lm_head_mix(tables, g, bb, stream, err)) return false;
     strata::kernels::quantize_q8_K(bb.mixed, bb.head_q8k, g.n_embd, stream);
+#if defined(STRATA_HIP_GFX906)
+    // Opt-in path.  Refuse loudly rather than silently degrade when the env var is set but the
+    // two-card setup was not registered, or when the weight is not a Q8_K S-form.
+    if (head_vocab_split_enabled()) {
+        if (!g_head_vocab_split.ready) {
+            err = "lm_head: STRATA_HEAD_VOCAB_SPLIT=1 but head_vocab_split_init was not called";
+            return false;
+        }
+        if (!wo->wants_q8k() || wo->native_data || !wo->resident) {
+            err = "lm_head: STRATA_HEAD_VOCAB_SPLIT requires a resident Q8_K S-form output.weight";
+            return false;
+        }
+        std::string split_err;
+        if (strata_head_vocab_split_run(g_head_vocab_split,
+                                        planes.codes, planes.scales, planes.offset,
+                                        bb.head_q8k, logits, (int) g.n_embd, (int) wo->ne1,
+                                        form.code_bits, form.code_bias, form.group_elems,
+                                        (int) form.codebook, form.has_offset ? 1 : 0,
+                                        stream, split_err)) return true;
+        err = "lm_head: " + split_err;
+        return false;
+    }
+#endif
     return gemv_quantized(*wo, planes, form, bb.head_q8k, bb.head_q8k, logits,
                           g.n_embd, wo->ne1, "output.weight", stream, err);
 }
@@ -1649,4 +1963,4 @@ bool block_layer(const WeightTable& tables, const ModelGeometry& g, int64_t laye
 // which holds for `session_token`, where the caller supplies them, and does NOT hold for a host loop that
 // has only just seen the router.  That is why the captured path calls the halves separately.
 if (!block_layer_pre(tables, g, layer, pos, pos_base, gb, qst, qb, mb, k, bb, stream, err, db, ple))        return false;    return block_layer_post(tables, g, layer, k, mb, bb, parts, stream, err);}}
-// namespace strata::core
+}  // namespace strata::core

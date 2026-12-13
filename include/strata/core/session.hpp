@@ -26,6 +26,23 @@
 
 namespace strata::core {
 
+/// `-1` as a pass argument to `session_loop_lane_snapshot`: the session's canonical (live) state, i.e. the
+/// buffers the existing capture, loop and parking paths already read and write.  Pass `0..N-1` for a lane.
+constexpr int kLoopPassCanonical = -1;
+
+/// ONE per-pass state lane for a future looped Flash Next pass (DEC-20261130-005).  Opt-in, sized once at session
+/// setup, and carved from the SAME device arena as the canonical state - nothing is allocated on the token path.
+///
+/// A lane owns its QSA KV/indexer arrays (at `SessionState::loop_lane_cells` cells, not the full context - a loop
+/// pass only appends a window) and its GDN recurrence/conv state.  It borrows the canonical state's rope table,
+/// which is a function of the context and not of the pass.  The lane QSA states are real `QsaState` objects, so a
+/// future kernel can use the existing QSA entry points on them unchanged.
+struct LoopLaneState {
+    int pass = -1;               ///< slot index, 0..loop_lane_count-1
+    QsaState* qsa = nullptr;     ///< [qsa_alloc] per-QSA-layer slices, rope borrowed from the primary state
+    float* gdn_state = nullptr;  ///< [gdn_alloc][gdn_state_floats] - SAME layout as `SessionState::gdn_state`
+};
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
@@ -86,6 +103,33 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+
+    // ================================ OPT-IN LOOP LANES (DEC-20261130-005) ================================
+    //
+    // `STRATA_FN_LOOP_LANES=N` (N = 1..64, default 0) carves N extra per-pass QSA KV slices and GDN recurrence
+    // lanes into THIS arena.  N=0 adds ZERO bytes and leaves every pointer below null, so the default carve and
+    // every existing call path are byte-identical to the release.  The env is read once, at first use, like
+    // `g_qfuse()` in verify.cpp.  `STRATA_FN_LOOP_CELLS=M` (default 512) caps a lane's KV window; a pass that
+    // appends more than M cells into a lane must be grown by the caller (this is a prepared carve, not a driver).
+    // With `--kv-grow` a lane's K/V pools live in their own elastic VMM ranges (as they do for the primary state),
+    // so those pools are outside this byte count; every non-elastic part of the lane is inside it.
+    //
+    // WHY THIS SHAPE: DEC-20261130-005's STRATA_FN_LOOP_PASSES patch could not be quality-gated because it needed
+    // --no-capture, which forces --no-pool, and the split engine then refused to start for verify.  Lanes are
+    // carved once and selected with an async copy, so capture AND the CPU expert pool stay on for a looped pass.
+    //
+    // WHY DEVICE-INDEXED, NOT POINTER-SWAPPED: a captured graph bakes pointers, so rebinding `qsa_states` /
+    // `gdn.state` between passes would silently make every replay use ONE pass.  Instead the active slot lives in
+    // a fixed-address DEVICE int that future kernels read through
+    // `engine/src/kernels/cuda/loop_lanes_gfx906.hip.h::loop_pass_index()`.  `session_loop_lane_select` writes it
+    // with an H2D copy from a pinned mirror: legal inside a capture (a node that re-reads the source at replay)
+    // and outside one (a stream-ordered copy); no sync, no allocation, no conversation-parking changes.
+    int loop_lane_count = 0;              ///< N actually carved (0 = disabled)
+    int64_t loop_lane_cells = 0;          ///< KV cells per QSA slice, clamped to the session context
+    uint64_t loop_lane_bytes = 0;         ///< device bytes carved for the lanes (including the pass-index slot)
+    LoopLaneState* loop_lanes = nullptr;  ///< [loop_lane_count] host array; each points INTO the carve
+    int32_t* loop_pass_idx = nullptr;     ///< device int32: active slot, read by loop-aware kernels
+    int32_t* loop_pass_host = nullptr;    ///< pinned mirror, fixed source of the select H2D copy
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -106,6 +150,52 @@ void session_release(SessionState& s);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+
+// ================================ OPT-IN LOOP-LANE API ================================
+//
+// All six functions are NO-OPS (or return the documented disabled value) when `STRATA_FN_LOOP_LANES` was unset.
+// None of them synchronises the host, allocates device memory, or changes the captured graphs.  Every copy is
+// stream-ordered on `stream`, so it is legal both between replays and inside a capture region.
+
+/// The opt-in lane count, read once from the environment.  0 by default (byte-identical default path).
+int session_loop_lane_count();
+/// Lane KV capacity in cells: `STRATA_FN_LOOP_CELLS` (default 512), clamped to [1, max_cells].
+int64_t session_loop_lane_cells(int64_t max_cells);
+/// Extra device bytes the lane carve needs for this session range.  Pure arithmetic; 0 when lanes are disabled.
+uint64_t session_loop_lane_bytes(const ModelGeometry& g, int64_t max_cells, int64_t qsa_alloc, int64_t gdn_alloc);
+
+/// Selects the pass slot for subsequent loop-aware kernels by enqueuing an H2D copy of `pass` into the pinned
+/// mirror -> fixed device `loop_pass_idx`.  `pass` must be 0..loop_lane_count-1; with lanes disabled only
+/// `pass == 0` is accepted (a no-op: slot 0 / the canonical state is what the old path uses).  The pinned source
+/// is re-read at every graph replay, exactly like `stage_token`'s position staging.
+bool session_loop_lane_select(SessionState& s, int pass, void* stream, std::string& err);
+
+/// Stream-ordered D2D copy of the persistent per-pass state: QSA KV + indexer prefix and GDN recurrence + conv.
+/// `src_pass`/`dst_pass` are lane slots, or `kLoopPassCanonical` (-1) for the live session state.  Copies only
+/// the lane-sized KV prefix of a canonical state, so a full-context cache is never walked.  No host sync: a
+/// caller that needs the value on the host must sync itself (the existing parking path already does).
+bool session_loop_lane_snapshot(const ModelGeometry& g, SessionState& s, int src_pass, int dst_pass,
+                                void* stream, std::string& err);
+
+/// Zeroes every lane's QSA/GDN state and resets the device pass index to 0.  Used on a fresh sequence; the
+/// canonical state is left alone (session_zero already does that).
+bool session_loop_lane_zero(const ModelGeometry& g, SessionState& s, void* stream, std::string& err);
+
+/// LoopCD-Hidden, alpha = 0.15 in the looped-Flash-Next method (DEC-20261130-004/005).  `hidden` is the output
+/// hidden state (rows x cols device f32, row-major) that the head is about to consume; `reference` is the earlier
+/// pass' hidden state of the same shape (a lane snapshot in the wired driver).  Computes, ENTIRELY ON DEVICE with
+/// stream-ordered launches (no host sync, capturable):
+///
+///     h  = rms_norm(hidden), r = rms_norm(reference)
+///     e  = rms_norm((1+alpha)*h - alpha*r)
+///     hidden <- e
+///
+/// where rms_norm divides by sqrt(mean(x^2)+eps).  The fused, exact match-to-final variant is the device-only
+/// `loopcd_extrapolate_row` in engine/src/kernels/cuda/loop_lanes_gfx906.hip.h; a host TU cannot launch it (verify.cpp
+/// is compiled as CXX), so this composes the same extrapolation + rsqrt/RMS match from the existing device kernels.
+/// `scratch` must hold 2*rows*cols floats and must not overlap hidden/reference.
+bool session_loopcd_extrapolate(const float* reference, float* hidden, int64_t rows, int64_t cols,
+                                float alpha, float eps, float* scratch, void* stream, std::string& err);
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///

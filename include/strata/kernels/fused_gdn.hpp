@@ -38,4 +38,31 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
                               const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
                               int h_v, void* stream);
 
+#if defined(STRATA_HIP_GFX906)
+// ---- Opt-in window-resident GDN state path (STRATA_GDN_WINDOW_STATE=1), gfx906 only -------------------------
+// The deployed STRATA_GDN_FUSED_VERIFY kernel already holds the S tile in VGPRs across a window's W tokens, but
+// its persistent state is FP32-only and it never writes back.  The functions below use the same wave64 arithmetic
+// and add (a) a block-scaled FP16 state representation and (b) a same-launch write-back.  The state is read once
+// per call and all W tokens' recurrence runs on the resident tile.  Nothing here is called on the default path:
+// with the env unset the existing gdn_step_norm_multi / gdn_verify_fused_multi paths are byte-identical.
+
+/// Read STRATA_GDN_WINDOW_STATE once (nonzero = use the window-resident path).  Declared (and defined) only when
+/// STRATA_HIP_GFX906 is set, so callers must guard on that macro exactly as for gdn_verify_fused_multi.
+bool gdn_window_state_enabled();
+
+/// Verify half: read state once, run n_tok tokens with the tile resident, write y; leave state untouched.
+/// Same buffers, restrictions (S=128, h_k=16, h_v=48, 1<=n_tok<=8, no keep / batch / q8_1) and bitwise math as
+/// gdn_verify_fused_multi.  With fp16_state=true, `state` is a __half [S][HV][S] tile followed by float
+/// scale[HV][512]; the exact byte layout is documented in engine/src/kernels/cuda/gdn_window_state_gfx906.hip.h.
+void gdn_window_state_verify(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                             const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                             void* stream, bool fp16_state = false);
+
+/// Commit-all half: read state once, replay n_tok tokens (recurrence only - no q readout or RMSNorm), write the
+/// advanced tile back once.  Equivalent to gdn_step_norm_multi's no-output commit when n_tok == n_keep.  Use the
+/// existing commit kernel when a state after a prefix (n_keep < n_tok) is needed.
+void gdn_window_state_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                             int h_k, int h_v, int n_tok, void* stream, bool fp16_state = false);
+
+#endif  // STRATA_HIP_GFX906
 }  // namespace strata::kernels

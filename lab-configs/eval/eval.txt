@@ -1,0 +1,472 @@
+
+// ===== FILE: docs/DETAILS.md =====
+# Strata engine and server reference
+
+This page is the technical reference for the Qwen engine and its server: measured speed, the HTTP API, the settings in
+`strata-<model>.json`, memory modes and the speed switches. It is for people who run Strata from a source checkout, tune
+an installation or connect their own software. It describes the current release. Dated measurements are in
+[History / older measurements](#history--older-measurements) at the end.
+
+New here? Start with the [README](../README.md). Installing is in [INSTALL.md](INSTALL.md), the models are in
+[MODELS.md](MODELS.md), common problems are in [TROUBLESHOOTING.md](TROUBLESHOOTING.md). DeepSeek V4.1-Flash has its own
+engine and is covered in [MODELS.md](MODELS.md); nothing below applies to it unless stated.
+
+> **On this page:** [Quick start](#quick-start) · [Speed](#speed-measured) · [Which model?](#which-model) ·
+> [Windows](#windows) · [Linux](#linux) · [Memory modes](#memory-modes) · [Sharing the GPU](#sharing-the-gpu-with-other-programs-optional) ·
+> [API](#using-it) · [MCP tools](#tools-from-mcp-servers) · [MCP server](#manage-strata-from-your-ai-assistant-mcp-server) ·
+> [Images](#images-vision) · [Speed settings](#speed-settings) · [CPU workers](#cpu-workers-and-thread-placement) ·
+> [Per-card defaults](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) ·
+> [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Credits](#credits-and-licenses) ·
+> [History](#history--older-measurements)
+
+**Which flags go where.** `strata launch` has its own flags (`strata launch --help`). The engine and server flags below go
+in the `"args"` list of `strata-<model>.json` (source setup writes it) or on the `serve/server.py` command line.
+`START-HERE.bat`, `SETUP.bat`, `./setup.sh` and `run-<model>` exist only in a [source checkout](SOURCE_INSTALL.md). An
+installed app has none of them.
+
+## Quick start
+
+1. Install and start a model: [INSTALL.md](INSTALL.md) (app or Terminal) or [SOURCE_INSTALL.md](SOURCE_INSTALL.md).
+2. Check that the server answers. The default address is `http://127.0.0.1:8080`:
+
+   ```sh
+   curl http://127.0.0.1:8080/health
+   curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+     -d '{"model": "strata", "messages": [{"role": "user", "content": "Write a haiku about GPUs."}], "max_tokens": 512}'
+   ```
+
+3. Point your app at `http://127.0.0.1:8080/v1` with any API key, or run `strata connect` to list the apps Strata can configure.
+4. Change a setting by editing `strata-<model>.json` and restarting. Setup rewrites the file when you run it again and
+   keeps the keys it does not manage.
+
+---
+
+<a id="speed-measured"></a>
+## Speed (measured)
+
+**Measured on:** RTX 5070 12 GB, Ryzen 5 7600 (6 cores), 64 GB DDR5-5200, Windows, Qwen3.8-Flash-Next ISTA-DASLab packs,
+engine 0.1.26 with the settings setup writes (`--prefill auto`, 8-bit KV above 4K, KV streaming from 64K). One
+code-agent prompt per length, 256 generated tokens, MTP speculative decoding on. "262K" is the full context window (a
+259,943-token p
+// ===== FILE: docs/AMD_HIP.md =====
+# AMD Radeon: the HIP backend
+
+Strata runs on AMD Radeon cards through its HIP backend, the same engine as on NVIDIA compiled for AMD. This page is for
+people with an RX 6000, 7000 or 9000 card or a Radeon AI PRO R9700, and for anyone building the engine from source.
+The Ryzen AI Max "Strix Halo" APU has its own page: [STRIX_HALO.md](STRIX_HALO.md). Integrated Radeon chips in mini PCs are
+covered under [Integrated GPUs](#integrated-gpus-mini-pcs).
+
+## Quick start
+
+Use the matching [desktop app or Terminal](INSTALL.md). The engine package carries the HIP runtime, so only the AMD
+graphics driver must be installed (Windows: [AMD Software: Adrenalin Edition](https://www.amd.com/en/support/download/drivers.html);
+Linux: the kernel's amdgpu driver, no ROCm install). Terminal:
+
+```sh
+strata launch --plan       # shows what would happen, changes nothing
+strata launch              # sets up and serves
+```
+
+Source checkout on Linux ([SOURCE_INSTALL.md](SOURCE_INSTALL.md#amd-cards)):
+
+```sh
+./setup.sh --backend hip
+```
+
+Setup picks `--backend hip` by itself on a PC with no NVIDIA card Strata can use. Other AMD architectures and mixed AMD/NVIDIA
+runs are not supported. Use the [package table](#ready-made-packages) to match your card.
+
+## Supported cards
+
+| Card | Architecture | Status |
+| --- | --- | --- |
+| RX 7900 XT / XTX | gfx1100 | Maintainer-tested |
+| RX 9070 / 9070 XT, Radeon AI PRO R9700 | gfx1201 | Maintainer-tested ([RDNA4](#rdna4-gfx1201)) |
+| RX 9060 XT | gfx1200 | Validated by its owner |
+| RX 7800 XT / 7700 XT | gfx1101 | Validated by its owner |
+| RX 7600 XT | gfx1102 | Reported working, not validated |
+| RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
+| Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
+| Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
+| Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |
+
+Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are named and not supported by setup. RDNA1
+(gfx1012) builds by hand: [OLDER_GPUS.md](OLDER_GPUS.md#amd-building-gfx906-and-gfx1012).
+
+DeepSeek V4.1-Flash runs on the Radeon AI PRO R9700 on Linux, in the app and in the Terminal. The RX 9070 (gfx1200) engine package
+carries it but it is untested. Details: [MODELS.md](MODELS.md#deepseek-v41-flash).
+
+<a id="ready-made-packages-023"></a>
+## Ready-made packages
+
+The Terminal one-liner and `strata update` pick the package whose GPU code covers the card. The app installer
+(`Strata-0.2.9-windows-x64-setup.exe`, `Strata-0.2.9-linux-x86_64.AppImage`) has no engine inside: on its first start the app
+downloads the matching package for the card. You can also press **Update engine** in Settings (or run `strata update`).
+
+| Package (variant) | OS | GPU code inside | ROCm |
+| --- | --- | --- | --- |
+| `rx9070` | Windows | gfx1200, gfx1201 | 10.2.0a20260930 (TheRock) |
+| `rdna3` | Windows | gfx1100, gfx1
+// ===== FILE: docs/BENCHMARK_PROTOCOL.md =====
+# Strata standard benchmark protocol
+
+**Status: draft, implemented in `strata bench run`; pilot validation pending.** Protocol ID: `strata-qwen38-thinking-v1-draft.1`.
+Result format: `strata-standard-benchmark`, schema version `1`.
+
+This document specifies a repeatable community benchmark and the data a future website can consume. The
+required suite took **2 to 4 minutes after model loading** on the two machines it has been run on (RTX 3060 and
+2x RTX A4000, IQ3_XXS, Strata 0.2.1: 3 min 22 s and 2 min 22 s; the optional concurrency stage added 1.5 to 2 minutes).
+Slower machines take longer; everyone runs the same work. Downloads, installation, compilation, and model loading are
+excluded; so is the hashing of the model files that the runner does first (about 1 to 5 minutes for a 44 to 71 GB model).
+Report their duration separately if measured.
+
+`strata bench run` implements this protocol from Strata 0.2.1. It sends the frozen fixtures in
+`bench/prompts/standard-v1` (corpus SHA-256 `e75eff8b9feea04f745520b392c4c17d97aefc1ba185e222aa6740efa8f68407`)
+and writes the result format below. `BENCH.bat`, `./bench.sh`, and `tools/strata_bench.py` do not implement it.
+They stay the quick speed check described in the [community guide](COMMUNITY_BENCHMARKS.md). Do not rename their
+output or add a protocol ID to make it appear standard. The draft becomes final only after the measured pilot in the
+[activation checklist](#activation-checklist). The approved manifest described here does not exist yet.
+
+- [Run it](#run-it)
+- [Profile and settings](#profile-and-settings)
+- [Workload and scoring](#workload-and-scoring)
+- [Measurements](#measurements)
+- [Result contract](#result-contract)
+- [Submit and review](#submit-and-review)
+- [Activation checklist](#activation-checklist)
+
+## Run it
+
+Install Strata, set up the Flash-Next model you want to measure, and close other programs that use the GPU. Then:
+
+```sh
+strata bench run --profile NAME --track default --track-notes "0.2.1 release, setup defaults"
+strata bench run --url http://127.0.0.1:8080          # a server that is already running
+```
+
+With `--profile` the runner starts that profile's engine, waits for the model to load, runs the protocol, and stops
+the engine it started. If the profile is already serving, the runner uses that server and leaves it running; a
+server that has already answered requests is not freshly loaded, and the report says how many it had answered.
+`--no-start` forbids starting an engine. `--optional-concurrency` adds the optional stage.
+
+The runner checks every fixture against the bundle manifest before it sends anything, refuses to run if one byte
+differs, and rejects flags that would change the workload (`--concurrency`, `--repeat`, `--request-timeout`).
+`strata bench report DIR` prints a saved result again and re-validates it. Output goes to
+`bench/results/<UTC-date>-standard-<gpu>-<run-id>/` when the current folder has `bench/results`, otherwise to
+`./bench-results/`. Read the folder once before you share it: home folders, user and host names, private addresses,
+and keys are replaced, b
+// ===== FILE: docs/QUANTS.md =====
+# Unsloth's K-quants and Q8_0: formats, kernels and quality
+
+This page covers Unsloth's files of the model ([unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF),
+revision `38bb39e`; the repository's head `766911a` has the same files, byte for byte): what each file stores in
+each layer, which of Strata's kernels run those formats on each kind of hardware, and how close each file comes to
+the Q8_0 reference. Setup and the per-file details: [UD-Q4_K_XL](UNSLOTH_Q4.md), [UD-Q6_K_XL](UNSLOTH_Q6.md),
+[MODELS.md](MODELS.md).
+
+## What each file stores
+
+Read from the GGUF headers alone with `tools/quant_formats.py --hf unsloth/Qwen3.8-Flash-Next-GGUF 38bb39ee... <dir>`
+(HTTP range requests, nothing else is downloaded; on local shards: `tools/quant_formats.py <shard glob>`).
+
+The routed experts (gate, up, down; 512 per layer, 10 used per token) are where the files differ:
+
+| File | Download | Routed gate / up | Routed down | Routed experts | Per token (10 experts x 48 layers) |
+|---|---:|---|---|---:|---:|
+| UD-IQ4_XS | 93.7 GB | IQ3_S (IQ4_XS in layer 2) | IQ4_NL (Q8_0 in layers 2, 4, 30, 46, 47) | 55.4 GiB | 1.16 GB |
+| UD-Q4_K_XL | 111.3 GB | Q4_K (Q5_K in layer 2) | Q5_1 (Q8_0 in layers 2, 4, 30, 46, 47) | 71.7 GiB | 1.50 GB |
+| UD-Q5_K_XL | 158.3 GB | Q5_K (Q6_K in layer 2) | Q8_0 | 91.6 GiB | 1.92 GB |
+| UD-Q6_K_XL | 169.2 GB | Q6_K (Q8_0 in layer 2) | Q8_0 | 101.7 GiB | 2.13 GB |
+| Q8_0 | 188.2 GB | Q8_0 | Q8_0 | 119.5 GiB | 2.51 GB |
+
+Everything else is the same in all five: the attention, SSM, hyper-connection and shared-expert projections, the
+PLE key/value and the token embedding are Q8_0 (the small vectors, norms and the router F32; the QSA indexer BF16),
+the output head is Q8_0 (Q6_K in UD-IQ4_XS). The PLE table (`per_layer_token_embd`) is IQ4_NL (26.8 GiB) in UD-IQ4_XS
+and UD-Q4_K_XL and Q8_0 (50.7 GiB) in UD-Q5_K_XL, UD-Q6_K_XL and Q8_0. The dense side the GPU reads once per verify
+window is about 4.8 GB in every file.
+
+UD-Q5_K_XL, UD-Q6_K_XL and Q8_0 share their shards 2 (the output head) and 3 (the PLE table) byte for byte (the same
+SHA-256), so a PC that has one of them can link those two shards instead of downloading them again.
+
+## Kernels per format and backend
+
+| Format (role) | CUDA decode (grouped experts) | CUDA prompt | CPU pool | AMD (HIP) decode | AMD prompt | Intel (SYCL) decode | Intel prompt |
+|---|---|---|---|---|---|---|---|
+| Q4_K (gate/up) | yes | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; `STRATA_EXPERT_V2K=1` bitwise) | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; gfx11 fused (`STRATA_PF_FUSED_KQ=1`) | kernels built, not run with these files | FP16 path |
+| Q5_K (gate/up) | yes | as Q4_K | ggml AVX2 dot | as Q4_K | as Q4_K | kernels built, not run with these files | FP16 path |
+| Q6_K (gate/up) | yes (since this change; was `-DSTRATA_Q6K_EXPERTS=ON`) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | ggml AVX2 dot | yes (CUDA layout) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | kernels built, not run with these files | FP16 path |
+|
+// ===== FILE: src/core/verify.cpp =====
+// src/core/verify.cpp - see include/strata/core/verify.hpp.
+// HostGraphLaunch (the graph launched by the calling thread, or by a helper thread so this one can serve the doorbells): CUDA builds,
+// and the Windows HIP build (STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs the launch timing).
+#if (!defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)) || (defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(_WIN32))
+#define STRATA_VERIFY_HGL 1
+#endif
+#include "strata/core/batch_rows.hpp"
+#include "strata/core/sm75_series.hpp"
+#include "strata/core/sm120_series.hpp"
+#include "strata/core/defaults_026.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/verify.hpp"
+#include "strata/core/window_evict.hpp"
+#include "strata/core/expert_nibble.hpp"
+#include "strata/core/pin_budget.hpp"
+#if defined(STRATA_VERIFY_HGL)
+#include "strata/core/host_graph_launch.hpp"
+#endif
+#include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/dma_batch.hpp"
+#include "strata/core/spec_prob.hpp"
+#include "strata/core/spec_proposal.hpp"
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <intrin.h>
+#endif
+
+#include "strata/core/native_head.hpp"
+#include "strata/core/on_device.hpp"
+#include "strata/core/peer_experts.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/native_router.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/route_prior.hpp"
+#include "strata/kernels/cvec.hpp"
+#include "strata/kernels/gr.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/core/dispatch_stats.hpp"
+#include "strata/kernels/native_gr_postops.hpp"
+#include "strata/kernels/native_ple_postops.hpp"
+#include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/ngram.hpp"
+#include "strata/kernels/pdl.hpp"
+#include "strata/kernels/ple.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/rope.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/sampler.hpp"
+#include "strata/core/progress.hpp"
+#include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/kernels/dflash2.hpp"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <set>
+#include <mutex>
+#include <string>
+#include <optional>
+#include <thread>
+#include <vector>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include 
+// ===== FILE: include/strata/core/verify.hpp =====
+// include/strata/core/verify.hpp - plan v0.3 P6: the speculative VERIFY window.
+//
+// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
+// layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
+// what plain greedy decode would produce after token t, BIT FOR BIT: every kernel here is either the single-token
+// kernel applied per token, or a multi-token kernel whose per-token arithmetic is the single-token kernel's
+// (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the multi-token CPU
+// expert rows).  So a draft is accepted exactly when greedy decode would have produced it.
+//
+// What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed
+// experts on the CPU (measured on decode traces: 1.75x one token's misses for T=2, 2.4x for 3, 3.05x for 4).
+//
+// STATE.  The window appends K/V and indexer keys for all T positions and leaves the GDN state untouched.
+// `commit(n_keep)` then makes the first `n_keep` tokens permanent: the GDN conv history and recurrent state are
+// advanced by replaying those tokens from inputs the window stored, the indexer's key tail is restored from a
+// snapshot and the accepted keys re-appended (a rejected key can land in a slot the current block still needs),
+// and the PLE history is set to its snapshot after token n_keep-1.  K/V cells past the accepted prefix are simply
+// overwritten when those positions are processed again, before any query can read them.
+//
+// Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
+// selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
+#pragma once
+
+#include <cstdio>
+
+#include "strata/core/expert_source.hpp"
+#include "strata/core/flag_order.hpp"
+#include "strata/core/layer.hpp"
+#include "strata/core/session.hpp"
+#include "strata/kernels/sampler.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace strata::core {
+
+/// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
+/// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
+/// bytes arrive layer by layer: `run` holds a layer's plan (the first thing that lets the GPU read the layer's expert
+/// slots) back until `landed >= layer` for a layer with a swap (`has[layer]`).  Set `active` only around one window.
+struct AdaptGate {
+    struct Tick { std::atomic<int32_t>* counter; int32_t layer; };
+    std::atomic<int32_t> landed{-1};      ///< the highest layer whose swap copies have landed (n_layers: all of them)
+    std::atomic<bool> active{false};
+    std::vector<uint8_t> has;             ///< per layer: a swap 
+// ===== FILE: src/kernels/cpu/native_expert.cpp =====
+// Native (GGUF-form) experts: ggml activation quantizers and format-specific CPU row kernels.
+// Default keeps the existing dispatch. WindowInvariant preserves that dispatch's single-token arithmetic
+// while retaining shared weight decoding where the grouped kernel gives the same result.
+#include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/cpu/iq_avx512.hpp"
+#include "strata/kernels/cpu/iq_avx2.hpp"
+#include "strata/kernels/cpu/iq_avx1.hpp"
+#include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/nvfp4_avx2.hpp"
+#include "strata/kernels/cpu/nvfp4_avx512.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/cpu/tq_cpu.hpp"
+
+#include "ggml.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace strata::kernels::cpu {
+namespace {
+
+const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
+
+// Do the trellis rows take Strata's own kernels (tq_cpu.hpp)?  Always, unless STRATA_NO_TQ_KERNELS=1 asks for ggml-cpu's
+// vec_dot AND this ggml has the type (the agentionai fork; an upstream ggml does not, and must never be asked about it).
+bool tq_rows_own(int type) {
+    if (!tq_supported(type)) return false;
+    if (tq_kernels_enabled()) return true;
+    return type >= (int) GGML_TYPE_COUNT || traits(type) == nullptr || traits(type)->vec_dot == nullptr;
+}
+
+// Window-invariant arithmetic (NativeArithmetic::WindowInvariant): the reference rows below reproduce ggml-cpu's one-token dot bit for bit
+// only if that ggml was built to sum the same way (contraction of the scalar tail into an FMA, for one, depends on the build). So each
+// reference is checked once against the linked ggml on synthetic blocks, odd block counts included, and a mismatch sends the invariant
+// path to ggml's own one-token dot per token (slower, never different).
+bool iq4nl_reference_ok() {
+    static const bool ok = [] {
+        const ggml_type_traits_cpu* tr = traits(GGML_TYPE_IQ4_NL);
+        const ggml_type_traits_cpu* t8 = traits(GGML_TYPE_Q8_0);
+        if (tr == nullptr || tr->vec_dot == nullptr || t8 == nullptr || t8->from_float == nullptr) return false;
+        uint32_t seed = 4242u;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        for (const int n : {64, 96, 160, 640}) {   // even and odd numbers of blocks: the odd one ends in the scalar tail
+            constexpr int rows = 16;
+            const size_t rb = ggml_row_size(GGML_TYPE_IQ4_NL, (int64_t) n), nb = (size_t) n / 32, bb = rb / nb;
+            std::vector<uint8_t> w((size_t) rows * rb), act(ggml_row_size(GGML_TYPE_Q8_0, (int64_t) n));
+            for (auto& b : w) b = (uint8_t) rnd();
+            for (int r = 0; r < rows; ++r)
+                for (size_t k = 0; k < nb; ++k) { uint8_t* d = &w[(size_t) r * rb + k * bb]; d[0] = 0x66; d[1] = 0x2e; }
+       
+// ===== FILE: src/program/generate.cpp =====
+#include "strata/core/logit_bias.hpp"
+// src/program/generate.cpp - P2.S6: `strata generate`.
+//
+// THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
+// component; this is the thing that composes them into a token:
+//
+//     embed_row(token)  ->  48 captured layer graphs (the CPU expert pool behind the doorbell)  ->
+//     lm_head(R)        ->  sample        ->  embed_row(next)  ->  ...
+//
+// WHAT IT IS NOT.  There is no tokenizer here.  `pack/full/tokenizer/` and `tools/strata_tokenizer.py` exist,
+// and a C++ BPE is Phase 1's deliverable rather than this program's, so the prompt arrives as IDS via
+// `--tokens`.  That is not a placeholder: it is exactly what Gate C1 needs, because C1 compares logits against
+// llama.cpp on the SAME ids, and a tokenizer on only one side of that comparison is a second variable.
+//
+// AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
+// (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
+
+#include "strata/platform/memory.hpp"
+#include "strata/platform/io_priority.hpp"
+#include "strata/core/adapt_async_default.hpp"
+#include "strata/core/arch_defaults.hpp"
+#include "strata/core/gfx12_chunk.hpp"
+#include "strata/core/nv_chunk.hpp"
+#include "strata/core/nv_defaults.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/batch_telemetry.hpp"
+#include "strata/core/dma_batch.hpp"
+#include "strata/program/adaptive_range.hpp"
+#include "strata/core/run_manifest.hpp"
+#include "strata/core/device.hpp"
+#include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/expert_cache.hpp"
+#include "strata/core/expert_nibble.hpp"
+#include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/lookup_default.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/core/serve_stop_bound.hpp"
+#endif
+#include "strata/core/conversation_file.hpp"
+#include "strata/core/session_save_reclaim.hpp"
+#include "strata/core/conversation_memory.hpp"
+#include "strata/core/auto_cache.hpp"
+#include "strata/core/ple_residency.hpp"
+#include "strata/core/defaults_026.hpp"
+#include "strata/core/coupled_draft.hpp"
+#include "strata/core/expert_source.hpp"
+#include "strata/core/foresight_swap.hpp"
+#include "strata/core/pinned.hpp"
+#include "strata/core/pin_budget.hpp"
+#include "strata/core/uma_cache.hpp"
+#include "strata/core/remote_experts.hpp"
+#include "strata/core/on_device.hpp"
+#include "strata/core/peer_experts.hpp"
+#include "strata/core/layer.hpp"
+#include "strata/core/layout.hpp"
+#include "strata/core/session.hpp"
+#include "strata/core/weights.hpp"
+#include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/cpu/expert.hpp"
+#include "strata/kernels/cpu/pool.hpp"
+#include "strata/platform/aux_cpus.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/ngram.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include 

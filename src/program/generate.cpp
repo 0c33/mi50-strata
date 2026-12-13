@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/loop_adapter.hpp"   // opt-in trained loop adapter (--loop-adapter / STRATA_FN_LOOP_ADAPTER)
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -211,6 +212,34 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
         std::fclose(f);
     }
 }
+
+#if defined(STRATA_HIP_GFX906)
+// STRATA_DOLA_GFX906=1: a device-resident mid-layer tap, driven by the per-layer loop's existing HitFn seam.
+// No host sync, no allocation on the token path: the hook enqueues ONE D2D copy on the layer's stream.  It fires
+// at HitPhase::Launch of layer tap_at, which is AFTER pre[tap_at] has materialised layer tap_at-1's residual in
+// R (fused GR folds the pending write there) and BEFORE post[tap_at] can change it.  The driver arms/resets
+// launch_count once per token.  `next` chains to the VRAM expert tier's hook when one is installed.
+struct DolaTap {
+    const float* src_R = nullptr;      // ss.R (fixed for the session)
+    float* dst_R = nullptr;            // preallocated [g.hc][g.n_embd]
+    size_t bytes = 0;
+    int tap_at = -1;                   // Launch index of the layer whose OUTPUT we want (tap_at + 1)
+    int launch_count = 0;
+    bool armed = false;
+    strata::core::HitFn next = nullptr;
+    void* next_user = nullptr;
+};
+static DolaTap g_dola_tap;
+static void dola_tap_hook(void* user, void* stream, strata::core::HitPhase phase, const int32_t* ids, int64_t k) {
+    DolaTap& t = g_dola_tap;
+    if (phase == strata::core::HitPhase::Launch) {
+        const int n = t.launch_count++;
+        if (t.armed && n == t.tap_at && t.src_R != nullptr && t.dst_R != nullptr)
+            (void) cudaMemcpyAsync(t.dst_R, t.src_R, t.bytes, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+    }
+    if (t.next != nullptr) t.next(user, stream, phase, ids, k);
+}
+#endif  // STRATA_HIP_GFX906
 
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
 // logits for the window row it came from (before sampling, penalties and temperature).
@@ -601,6 +630,9 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 
 struct Options {
     std::string pack = "pack/full";
+    /// Opt-in trained loop adapter directory (ckpt_final.safetensors + ckpt_final.json). Empty = default path,
+    /// byte-identical to the last release.  STRATA_FN_LOOP_ADAPTER is an equivalent env form for gate scripts.
+    std::string loop_adapter;
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = 4096;
@@ -1025,6 +1057,8 @@ void usage() {
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
+                 "  --loop-adapter DIR   opt-in trained loop adapter (ckpt_final.safetensors + ckpt_final.json);\n"
+                 "                       default off, STRATA_FN_LOOP_ADAPTER is the env equivalent\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -3390,6 +3424,7 @@ int main(int argc, char** argv) {
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--pack") o.pack = next("--pack");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
@@ -6664,6 +6699,74 @@ int main(int argc, char** argv) {
                                  "follows)\n", st.dev, (double) fb / 1073741824.0);
         }
 
+    // ---- OPT-IN trained loop adapter.  Load once and upload in a single device allocation BEFORE any graph
+    // capture.  With neither the flag nor the env var this whole block is skipped: the default path and its byte
+    // counts are unchanged.  The adapter is inert until a device hook explicitly asks for it (see verify.cpp).
+    {
+        std::string dir = o.loop_adapter;
+        if (dir.empty()) {
+            const char* ev = std::getenv("STRATA_FN_LOOP_ADAPTER");
+            if (ev != nullptr && ev[0] != '\0') dir = ev;
+        }
+        if (!dir.empty()) {
+            std::string st = dir + "/ckpt_final.safetensors", js = dir + "/ckpt_final.json";
+            {   // also accept a direct path to ckpt_final.safetensors
+                std::ifstream probe(st, std::ios::binary);
+                if (!probe.good()) {
+                    st = dir;
+                    const size_t slash = dir.find_last_of("/\\");
+                    js = (slash == std::string::npos ? std::string(".") : dir.substr(0, slash)) + "/ckpt_final.json";
+                }
+            }
+            // One device allocation per GPU: a layer split runs stages on different cards, and a
+            // device pointer from GPU 0 is illegal on GPU 1. The ops objects are declared before the
+            // adapters so the adapters' destructors (which call free()) see live owners.
+            static struct CudaAdapterOps final : strata::core::DeviceOps {
+                bool alloc(size_t bytes, void** out, std::string* err) override {
+                    if (cudaMalloc(out, bytes) != cudaSuccess) { *err = "loop adapter: cudaMalloc failed"; return false; }
+                    return true;
+                }
+                bool copy_h2d(void* dst, const void* src, size_t bytes, std::string* err) override {
+                    if (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        *err = "loop adapter: cudaMemcpy H2D failed"; return false;
+                    }
+                    return true;
+                }
+                bool free(void* p, std::string* err) override {
+                    if (cudaFree(p) != cudaSuccess) { *err = "loop adapter: cudaFree failed"; return false; }
+                    return true;
+                }
+            } ops[2];
+            static strata::core::LoopAdapter adapters[2];   // process lifetime, one per device
+            std::string err;
+            const char* lanes_env = std::getenv("STRATA_FN_LOOP_LANES");
+            const int lanes = lanes_env != nullptr ? std::atoi(lanes_env) : 0;
+            int ndev = 1;
+            cudaGetDeviceCount(&ndev);
+            if (ndev > 2) ndev = 2;
+            int previous_dev = 0;
+            cudaGetDevice(&previous_dev);
+            for (int dev = 0; dev < ndev; ++dev) {
+                if (cudaSetDevice(dev) != cudaSuccess) continue;
+                if (!adapters[dev].load(st, js, &err)) {
+                    std::fprintf(stderr, "strata generate: --loop-adapter: %s\n", err.c_str());
+                    return 1;
+                }
+                std::fprintf(stderr, "strata generate: loop adapter ready on GPU%d: %zu tensors, %zu bytes, FNV1a64 0x%llx%s\n",
+                             dev, adapters[dev].report().tensor_count, adapters[dev].report().data_bytes,
+                             (unsigned long long) adapters[dev].report().data_fnv1a64,
+                             lanes > 0 ? " (device upload)" : " (host only)");
+                if (lanes > 0 && !adapters[dev].upload(ops[dev], &err)) {
+                    std::fprintf(stderr, "strata generate: --loop-adapter upload GPU%d: %s\n", dev, err.c_str());
+                    return 1;
+                }
+                strata::core::set_fn_loop_adapter_for_device(dev, &adapters[dev]);
+                if (dev == 0) strata::core::set_fn_loop_adapter(&adapters[dev]);
+            }
+            cudaSetDevice(previous_dev);
+        }
+    }
+
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
@@ -9116,6 +9219,37 @@ int main(int argc, char** argv) {
     strata::core::HitFn hit_fn =
         (o.no_pool || o.expert_cache <= 0) ? nullptr : &strata::core::expert_hit_run;
     void* pool_user = o.no_pool ? nullptr : (void*) &drive;
+#if defined(STRATA_HIP_GFX906)
+    // The DoLa gate/params are read once here, long before any capture or token.  Disabled by default; the
+    // three device buffers stay null and the loop below keeps its original hit_fn / token graph / sampler.
+    const strata::kernels::DolaContrastParams dola_p =
+        strata::kernels::dola_contrast_params_from_env();
+    float* d_dola_R = nullptr;         // [g.hc][g.n_embd] mid-layer residual snapshot
+    float* d_dola_logits = nullptr;    // [n_vocab] head output for that snapshot
+    float* d_dola_out = nullptr;       // [n_vocab] gated contrastive logits fed to the sampler
+    int d_dola_tap_at = -1;            // Launch index of the layer AFTER the tapped layer
+    if (dola_p.enabled) {
+        const char* e = std::getenv("STRATA_DOLA_LAYER");   // optional: which layer to tap, default n_layers/2
+        int64_t layer = g.n_layers / 2;
+        if (e != nullptr && *e != '\0') {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e && v >= 0) layer = v;
+        }
+        if (layer >= g.n_layers - 1) layer = g.n_layers - 2;
+        d_dola_tap_at = (int) layer + 1;
+        g_dola_tap.tap_at = d_dola_tap_at;
+        g_dola_tap.src_R = ss.R;
+        g_dola_tap.bytes = (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
+        g_dola_tap.next = hit_fn;
+        g_dola_tap.next_user = pool_user;
+        std::fprintf(stderr,
+                     "strata generate: DoLa (gfx906) on: lambda %.3f, entropy %.3f nats, margin %.3f, "
+                     "gate %u, mid layer %lld (tap at Launch of %d)\n",
+                     dola_p.lambda, dola_p.entropy_threshold, dola_p.margin_threshold, dola_p.gate_mode,
+                     (long long) layer, d_dola_tap_at);
+    }
+#endif  // STRATA_HIP_GFX906
     std::fprintf(stderr, "strata generate: %d expert-pool workers%s%s\n", pool.workers(),
                  pool.host_works() ? " + the host thread" : "",
                  o.no_pool ? " (UNUSED: --no-pool)" : "");
@@ -9178,6 +9312,18 @@ int main(int argc, char** argv) {
                      "captured path; `--no-capture` never records it. Drop one of the two.\n");
         return 2;
     }
+#if defined(STRATA_HIP_GFX906)
+    if (dola_p.enabled && (o.no_capture || native_pack || g.n_layers < 2)) {
+        std::fprintf(stderr,
+                     "strata generate: STRATA_DOLA_GFX906 needs the per-layer captured graph loop "
+                     "(not --no-capture, not a native pack) and at least 2 layers for the mid-layer tap.\n");
+        return 2;
+    }
+    if (dola_p.enabled && o.spec > 0)
+        std::fprintf(stderr,
+                     "strata generate: DoLa is wired only at the CLI decode call site; speculative verify "
+                     "windows keep their own sampler.\n");
+#endif  // STRATA_HIP_GFX906
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
@@ -9588,7 +9734,13 @@ int main(int argc, char** argv) {
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
     const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
-    if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
+    // DoLa taps between layers through the HitFn seam, so a single whole-token graph (which has no host
+    // seam) must not be captured when it is on.  With DoLa off this condition is exactly the old one.
+    if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr
+#if defined(STRATA_HIP_GFX906)
+        && !dola_p.enabled
+#endif
+    ) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
@@ -9654,6 +9806,9 @@ int main(int argc, char** argv) {
                      (long long) resident);
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
+#if defined(STRATA_HIP_GFX906)
+        !dola_p.enabled &&
+#endif
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
@@ -20144,6 +20299,19 @@ int main(int argc, char** argv) {
     double prefill_batched_ms = 0;
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
+#if defined(STRATA_HIP_GFX906)
+    // Allocate the DoLa tap ONCE, after every bench/capture early exit and before the first token.  Nothing
+    // here is reached when the opt-in is off, so the default VRAM footprint and the capture set are unchanged.
+    if (dola_p.enabled) {
+        if (cudaMalloc((void**) &d_dola_R, g_dola_tap.bytes) != cudaSuccess ||
+            cudaMalloc((void**) &d_dola_logits, (size_t) n_vocab * 4) != cudaSuccess ||
+            cudaMalloc((void**) &d_dola_out, (size_t) n_vocab * 4) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: DoLa device buffers could not be allocated\n");
+            return 1;
+        }
+        g_dola_tap.dst_R = d_dola_R;
+    }
+#endif  // STRATA_HIP_GFX906
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
     if (o.prefill_chunk > 0 && n_prompt > 1) {
@@ -20400,10 +20568,26 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                     return 1;
                 }
-            } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, /*overlap=*/true, main_cs,
-                                        err, layer_stage, &loop_scratch)) {
-                std::fprintf(stderr, "strata generate: session_loop: %s\n", err.c_str());
-                return 1;
+            } else {
+#if defined(STRATA_HIP_GFX906)
+                // Arm the mid-layer tap for THIS token.  The hook is stream-ordered between the layer
+                // graphs; no sync and no allocation, so it stays legal on a captured stream.
+                if (dola_p.enabled) {
+                    g_dola_tap.launch_count = 0;
+                    g_dola_tap.armed = true;
+                }
+                strata::core::HitFn loop_hit = dola_p.enabled ? &dola_tap_hook : hit_fn;
+#else
+                strata::core::HitFn loop_hit = hit_fn;
+#endif
+                if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, loop_hit, pool_user, /*overlap=*/true, main_cs,
+                                                err, layer_stage, &loop_scratch)) {
+                    std::fprintf(stderr, "strata generate: session_loop: %s\n", err.c_str());
+                    return 1;
+                }
+#if defined(STRATA_HIP_GFX906)
+                if (dola_p.enabled) g_dola_tap.armed = false;
+#endif
             }
         }
         if (final_r != nullptr) {
@@ -20429,6 +20613,23 @@ int main(int argc, char** argv) {
         if (half_dump != nullptr) {
             std::fwrite(half_stage, sizeof(float), (size_t) g.n_layers * (size_t) half_stride, half_dump);
         }
+#if defined(STRATA_HIP_GFX906)
+        // DoLa: run the SAME head over the tapped mid-layer residual.  All scratch pointers are shared with
+        // the final head (mid_bb is a shallow copy); the two runs are ordered on `token_stream`, so the final
+        // head's overwrite of bb.mixed / bb.inject happens after the mid logits are already in d_dola_logits.
+        if (dola_p.enabled) {
+            strata::core::BlockBuffers mid_bb = ss.block;
+            mid_bb.R = d_dola_R;
+            const bool mid_ok = native_head.loaded()
+                ? (strata::core::lm_head_mix(wt, g, mid_bb, token_stream, err) &&
+                   native_head.run(mid_bb.mixed, d_dola_logits, token_stream, err))
+                : strata::core::lm_head(wt, g, mid_bb, d_dola_logits, token_stream, err);
+            if (!mid_ok) {
+                std::fprintf(stderr, "strata generate: DoLa mid-layer head: %s\n", err.c_str());
+                return 1;
+            }
+        }
+#endif  // STRATA_HIP_GFX906
         if (!run_head(token_stream)) {
             std::fprintf(stderr, "strata generate: lm_head: %s\n", err.c_str());
             return 1;
@@ -20492,7 +20693,21 @@ int main(int argc, char** argv) {
         // The draw is Philox(seed, position), as in a verify window (row t at pos0 draws pos0 + t): a seed gives
         // the same text whether a token comes from this path or from the speculative loop below.
         sp.counter = (uint64_t) pos;
-        strata::kernels::sample_tokens(d_logits, 1, (int) n_vocab, nullptr, 0, sp, d_next, token_stream);
+        const float* sample_logits = d_logits;
+#if defined(STRATA_HIP_GFX906)
+        // Contrastive rewrite is a pure device kernel: no sync, no allocation, capturable.  It runs after the
+        // raw-logits readback/dump above, so --dump-logits keeps showing the untouched final distribution.
+        if (dola_p.enabled) {
+            if (!strata::kernels::dola_contrast_apply(d_logits, d_dola_logits, d_dola_out, 1,
+                                                      (int) n_vocab, dola_p, nullptr, token_stream)) {
+                std::fprintf(stderr, "strata generate: DoLa contrast launch failed at position %lld\n",
+                             (long long) pos);
+                return 1;
+            }
+            sample_logits = d_dola_out;
+        }
+#endif  // STRATA_HIP_GFX906
+        strata::kernels::sample_tokens(sample_logits, 1, (int) n_vocab, nullptr, 0, sp, d_next, token_stream);
         if (cudaMemcpyAsync(&next, d_next, sizeof(int), cudaMemcpyDeviceToHost,
                             (cudaStream_t) token_stream) != cudaSuccess ||
             cudaStreamSynchronize((cudaStream_t) token_stream) != cudaSuccess) {
@@ -21622,6 +21837,12 @@ int main(int argc, char** argv) {
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);
+#if defined(STRATA_HIP_GFX906)
+    cudaFree(d_dola_out);
+    cudaFree(d_dola_logits);
+    cudaFree(d_dola_R);
+    g_dola_tap = DolaTap{};
+#endif
     cudaFree(d_next);
     cudaFree(d_logits);
     cudaFree(d_emb);

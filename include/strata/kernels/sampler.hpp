@@ -146,4 +146,35 @@ inline void slot_penalty_rows(const int* rows, const int32_t* tokens, int S, con
     }
 }
 
+// ---- OPT-IN gfx906 DoLa / EARLY-EXIT CONTRASTIVE DECODING ----------------------------------------------------
+// Training-free and OFF by default: with no STRATA_DOLA_GFX906=1 the engine's logits are byte-identical to the
+// release build.  The primitive in engine/src/kernels/cuda/dola_contrast_gfx906.hip.h rewrites a row's logits as
+// `logits_final - lambda * logits_mid` only when the FINAL distribution of that row is uncertain, i.e. its
+// entropy is above `entropy_threshold` OR its top1-top2 margin is below `margin_threshold`.
+//
+// Both logit buffers and `out` are DEVICE pointers, preallocated by the caller.  Nothing here allocates, reads
+// the env, or synchronises in the hot path, so calls can be captured into a graph.  This is a primitive only:
+// sample_tokens and the verify/session paths do not call it.  Produce `logits_mid` by running the SAME lm_head
+// on a captured mid-layer hidden state, call dola_contrast_apply(), then pass `out` to sample_tokens().
+#if defined(STRATA_HIP_GFX906)
+struct DolaContrastParams {
+    bool enabled = false;             // from STRATA_DOLA_GFX906 (1 = on); false makes apply a no-op
+    float lambda = 0.5f;              // STRATA_DOLA_LAMBDA: contrast strength (final - lambda * mid)
+    float entropy_threshold = 2.0f;   // STRATA_DOLA_ENTROPY: nats; gate when H(final) > threshold
+    float margin_threshold = 1.0f;    // STRATA_DOLA_MARGIN: logits; gate when top1 - top2 < threshold
+    unsigned gate_mode = 3u;          // STRATA_DOLA_GATE: bit 0 entropy, bit 1 margin, OR'd; 0 = contrast every row
+};
+
+// The env is read once, on the first call (function-local static).  Cache the result at init and pass it explicitly.
+DolaContrastParams dola_contrast_params_from_env();
+
+// Writes the gated contrastive logits into `out`; `out` may alias `logits_final` for in-place use (confident rows
+// are then not written at all).  `logits_mid` is a distinct, preallocated [n_tokens, n_vocab] device buffer.
+// `gate_out` is optional preallocated int32[n_tokens] telemetry: 1 = contrast applied to that row; nullptr skips it.
+// Returns false and launches nothing when !p.enabled or an argument is invalid.  Device pointers; capturable.
+bool dola_contrast_apply(const float* logits_final, const float* logits_mid, float* out,
+                         int n_tokens, int n_vocab, const DolaContrastParams& p,
+                         int* gate_out, void* stream);
+#endif  // STRATA_HIP_GFX906
+
 }  // namespace strata::kernels

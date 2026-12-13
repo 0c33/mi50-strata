@@ -24,6 +24,9 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
 #include "strata/core/emulate.hpp"
+#if defined(STRATA_HIP_GFX906)
+#include "dola_contrast_gfx906.hip.h"   // opt-in gfx906 DoLa contrastive decoding (STRATA_DOLA_GFX906=1)
+#endif
 
 #include <cuda_runtime.h>
 
@@ -1333,6 +1336,41 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
+
+#if defined(STRATA_HIP_GFX906)
+// Opt-in gfx906 DoLa contrastive decoding.  Env is read once, never in the capture path; the caller may cache
+// the returned struct at init and pass it to dola_contrast_apply() explicitly.
+DolaContrastParams dola_contrast_params_from_env() {
+    static const DolaContrastParams c = [] {
+        DolaContrastParams p;
+        p.enabled = env_flag("STRATA_DOLA_GFX906");
+        const auto numeric = [](const char* name, float def) {
+            const char* e = std::getenv(name);
+            if (e == nullptr || *e == '\0') return def;
+            char* end = nullptr;
+            const float v = std::strtof(e, &end);
+            return end != e && std::isfinite(v) ? v : def;
+        };
+        p.lambda            = numeric("STRATA_DOLA_LAMBDA", 0.5f);
+        p.entropy_threshold = numeric("STRATA_DOLA_ENTROPY", 2.0f);
+        p.margin_threshold  = numeric("STRATA_DOLA_MARGIN", 1.0f);
+        const char* g = std::getenv("STRATA_DOLA_GATE");
+        if (g != nullptr && *g != '\0') {
+            char* end = nullptr;
+            const long v = std::strtol(g, &end, 0);
+            if (end != g && v >= 0 && v <= 3) p.gate_mode = (unsigned) v;
+        }
+        return p;
+    }();
+    return c;
+}
+
+bool dola_contrast_apply(const float* logits_final, const float* logits_mid, float* out,
+                         int n_tokens, int n_vocab, const DolaContrastParams& p,
+                         int* gate_out, void* stream) {
+    return dola906::launch(logits_final, logits_mid, out, n_tokens, n_vocab, p, gate_out, stream);
+}
+#endif  // STRATA_HIP_GFX906
 
 namespace {
 int coupled_blocks(int nv) { return (nv + kSplitBlockSpan - 1) / kSplitBlockSpan; }

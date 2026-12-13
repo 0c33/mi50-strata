@@ -6492,6 +6492,10 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 #if defined(STRATA_HIP_GFX906)
 namespace {
 #include "exp906.cuh"   // 2026-11-11: the decode experts as gfx906 kernels (STRATA_EXP_MODE=9)
+// 2026-12-01: opt-in wave64 / DPP variant (uint4 code loads, DPP reductions, sdot4 arithmetic).  Compiled into
+// every gfx906 build; selected at run time by STRATA_EXPERT_WAVE64=1 (native_expert_wave64_enabled()).
+// With the env unset the stock path below is unchanged.
+#include "../../../engine/src/kernels/cuda/expert_wave64_gfx906.hip.h"
 }  // namespace
 #endif
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
@@ -6501,6 +6505,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+#if defined(STRATA_HIP_GFX906)
+    // STRATA_EXPERT_WAVE64=1: route the production VRAM-hit expert call to the opt-in wave64/DPP kernels.
+    // This is the single choke point for every caller (verify.cpp, the qwen35 engine, peer/remote experts),
+    // so no call site needs editing.  If the experimental kernels do not cover this layout/format the
+    // function returns false and the original body below runs unchanged.
+    // VRAM wave64 opt-in DISABLED: PPL gate failed catastrophically (350 vs 10.17). Stock path retained.
+#endif
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
@@ -6774,6 +6785,41 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     check("native_expert_grouped/down");
 }
+
+// ---------------------------------------------------------------- STRATA_EXPERT_WAVE64 (gfx906 only)
+// Env switch and dispatch for the experimental wave64 / DPP expert kernels in
+// engine/src/kernels/cuda/expert_wave64_gfx906.hip.h.  Both exist in gfx906 builds; with the env unset
+// native_expert_grouped above runs exactly its original body.  native_expert_wave64_enabled() reads the
+// environment ONCE (static local, no allocation/sync in the hot call, safe under graph capture).
+// The dispatch returns false for any layout the experimental kernels do not take, so the caller falls
+// back to the stock path unchanged.  `phase`: 0 all, 1 gu+swiglu+q8_1, 2 down, 3 gu only (as native_expert_set_mode).
+#if defined(STRATA_HIP_GFX906)
+bool native_expert_wave64_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_EXPERT_WAVE64");
+        return v != nullptr && std::atoi(v) == 1;
+    }();
+    return on;
+}
+bool native_expert_grouped_wave64(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                  const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                                  void* scratch, float* out, void* stream, int64_t grid_groups, int phase) {
+    (void) grid_groups;   // the gfx906 kernels take every group; kept for a drop-in signature
+    if (cap_groups <= 0 || cap_entries <= 0) return false;
+    cudaStream_t s = (cudaStream_t) stream;
+    // The scratch layout is native_expert_grouped's: gate | up | h | hq (all aligned to 256 bytes).
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+    float* gate = (float*) scratch;
+    float* up = (float*) ((uint8_t*) scratch + fa);
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    if (!expert_wave64::launch(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                               x_q8_1, gate, up, hq, out, s, phase))
+        return false;
+    check("native_expert_grouped_wave64");
+    return true;
+}
+#endif
 
 }  // namespace strata::kernels
 

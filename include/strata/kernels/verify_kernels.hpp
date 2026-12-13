@@ -17,6 +17,9 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
+#if defined(STRATA_HIP_GFX906)
+#include <string>
+#endif
 
 namespace strata::kernels {
 
@@ -65,6 +68,31 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+#if defined(STRATA_HIP_GFX906)
+/// Experimental gfx906 wave64 scratch-free fused verify: the solo path's recurrence + output norm in one launch,
+/// reading the same buffers as gdn_step_norm_multi but leaving `state` untouched (no keep, no q8_1 output).
+/// Requires S=128, h_k=16, h_v=48, n_tok <= 8; launched on `stream` with no host allocation or sync.
+/// With STRATA_GDN_WINDOW_STATE=1 this wrapper dispatches instead to gdn_window_state_verify (fused_gdn.hpp): the
+/// same window-resident arithmetic with the per-token LDS reduction removed; unset/0 keeps this kernel exactly as it
+/// was.  No change to the caller: buffers, validation, stream and the no-write-back contract are identical.
+void gdn_verify_fused_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
+                            const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+                            void* stream);
+
+/// Opt-in (STRATA_HEAD_WINDOW_BATCH=1), default-off window-batched CANONICAL lm_head for gfx906.
+/// The stock head runs gemv_quantized once per token and streams the whole output weight W times; this launch
+/// reads each 16-element weight tile once and dots it against all W staged Q8_K token activations with a
+/// native-wave64 DPP reduction.  The caller stages the Q8_K images with `quantize_q8_K` into the buffer from
+/// `head_window_batch_scratch` (allocated by `head_window_batch_init` on the host, before graph capture).
+/// Returns false without launching when the form is outside the supported subset; the caller then keeps the
+/// per-token path.  Numeric parity is close but NOT bitwise (different lane loop, DPP instead of shfl_down).
+bool head_window_batch_init(int n_in, int max_tok, int device, std::string& err);
+void* head_window_batch_scratch(int device);
+bool head_window_batch_gfx906(const uint8_t* xq8k, const uint8_t* codes, const float* scales,
+                              const float* offset, float* logits, int n_tok, int n_in, int n_out,
+                              int code_bits, int code_bias, int group_elems, bool iq4nl, bool has_offset,
+                              void* stream);
+#endif
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as

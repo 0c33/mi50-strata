@@ -5,6 +5,8 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/kv_q8.hpp"   // KV_Q8_GROUP / kv_q8_bytes_per_cell: lane-sized KV copies
+#include "strata/kernels/kv_q4.hpp"   // kv_q4_bytes_per_head: ditto for --kv q4_0 / k8v4 lanes
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -14,6 +16,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +41,112 @@ uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 uint64_t gdn_state_floats(const ModelGeometry& g) {
     return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+}
+
+// The pass-index slot is its own 256-byte-aligned region at the END of the session carve.  Keeping it inside the
+// arena means a session base + session_bytes() allocation covers everything the lane API touches.
+constexpr uint64_t LOOP_PASS_IDX_CARVE = 256;
+
+/// One lane's QSA state.  `ring_cells = -1` forces a fully resident state: a loop window is short, and a lane
+/// must NOT allocate a pinned host KV copy (that would add per-pass RAM pressure and a streamed pointer layout
+/// the existing QSA kernels do not use on a lane).  `with_rope = false`: the canonical primary owns the table.
+uint64_t lane_qsa_bytes(const ModelGeometry& g, int64_t cells) {
+    return qsa_state_bytes(g, cells, /*with_rope=*/false, /*ring_cells=*/-1);
+}
+uint64_t lane_gdn_bytes(const ModelGeometry& g, int64_t gdn_alloc) {
+    return (uint64_t) std::max<int64_t>(gdn_alloc, 0) * gdn_state_floats(g) * 4;
+}
+
+}  // namespace
+
+// ================================ OPT-IN LOOP LANES (DEC-20261130-005) ================================
+
+int session_loop_lane_count() {
+    static const int n = [] {
+        const char* e = std::getenv("STRATA_FN_LOOP_LANES");
+        int v = e != nullptr ? std::atoi(e) : 0;
+        if (v < 0) v = 0;
+        if (v > 64) v = 64;          // a bounded carve: N is a compile/setup-time choice, not a token-path input
+        return v;
+    }();
+#if defined(STRATA_GPU_METAL)
+    (void) n;                       // the Metal decode window owns the running state; leave it untouched
+    return 0;
+#else
+    return n;
+#endif
+}
+
+int64_t session_loop_lane_cells(int64_t max_cells) {
+    static const int64_t requested = [] {
+        const char* e = std::getenv("STRATA_FN_LOOP_CELLS");
+        long long v = e != nullptr ? std::atoll(e) : 512;
+        if (v < 1) v = 512;
+        if (v > (1LL << 20)) v = 1LL << 20;
+        return (int64_t) v;
+    }();
+    return max_cells > 0 ? std::min<int64_t>(requested, max_cells) : requested;
+}
+
+uint64_t session_loop_lane_bytes(const ModelGeometry& g, int64_t max_cells, int64_t qsa_alloc, int64_t gdn_alloc) {
+    const int n = session_loop_lane_count();
+    if (n <= 0) return 0;            // the default path's arithmetic and layout are unchanged
+    const uint64_t per_lane = lane_gdn_bytes(g, gdn_alloc) +
+                              (uint64_t) std::max<int64_t>(qsa_alloc, 0) * lane_qsa_bytes(g, session_loop_lane_cells(max_cells));
+    return align_up(LOOP_PASS_IDX_CARVE + (uint64_t) n * per_lane, SESSION_STATE_ALIGN);
+}
+
+namespace {
+
+/// Copies the PERSISTENT part of a QSA state - KV pools, indexer tail/dead/pooled keys, page table and block
+/// position - and nothing per-token (step/pos_dev) or shared (rope).  The count is the SMALLER of the two
+/// states' capacities, so a lane can snapshot into a full-context canonical state without reading past its own
+/// carve.  All copies are stream-ordered D2D: capturable, and no host sync.
+void copy_qsa_persistent(const QsaState& src, QsaState& dst, const strata::kernels::QsaShapes& s, cudaStream_t cs) {
+    const uint64_t slots = (uint64_t) std::min(src.n_slots, dst.n_slots);
+    const uint64_t rows = slots * (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+    if (src.kv_hybrid) {
+        const uint64_t scale = rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+        cudaMemcpyAsync(dst.k_q, src.k_q, rows * (uint64_t) s.head_dim, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(dst.k_scale, src.k_scale, scale, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(dst.v_q4, src.v_q4, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim),
+                        cudaMemcpyDeviceToDevice, cs);
+    } else if (src.kv_q4) {
+        const uint64_t b = rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+        cudaMemcpyAsync(dst.k_q4, src.k_q4, b, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(dst.v_q4, src.v_q4, b, cudaMemcpyDeviceToDevice, cs);
+    } else if (src.kv_int8) {
+        const uint64_t codes = rows * (uint64_t) s.head_dim;
+        const uint64_t scale = rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+        cudaMemcpyAsync(dst.k_q, src.k_q, codes, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(dst.v_q, src.v_q, codes, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(dst.k_scale, src.k_scale, scale, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(dst.v_scale, src.v_scale, scale, cudaMemcpyDeviceToDevice, cs);
+    } else {
+        const uint64_t bytes = rows * (uint64_t) s.head_dim * 2;
+        cudaMemcpyAsync(dst.k_pool, src.k_pool, bytes, cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(dst.v_pool, src.v_pool, bytes, cudaMemcpyDeviceToDevice, cs);
+    }
+    // A lane is always fully resident (identity page table).  A streamed canonical state's table maps blocks to
+    // VRAM SLOTS, not to pages: copying it would make the lane read unrelated KV.  Copy the table only when both
+    // sides use the same identity layout; the lane keeps its own identity table otherwise.
+    if (slots > 0 && src.kv_mode == 0 && dst.kv_mode == 0)
+        cudaMemcpyAsync(dst.page_table, src.page_table, slots * (uint64_t) s.page_size * 4,
+                        cudaMemcpyDeviceToDevice, cs);
+    if (s.idx_block > 1) cudaMemcpyAsync(dst.idx_tail, src.idx_tail,
+                                         (uint64_t) (s.idx_block - 1) * (uint64_t) s.idx_dim * 4,
+                                         cudaMemcpyDeviceToDevice, cs);
+    cudaMemcpyAsync(dst.idx_dead, src.idx_dead, (uint64_t) s.idx_dim * 4, cudaMemcpyDeviceToDevice, cs);
+    const uint64_t pooled = (uint64_t) std::min(src.idx_pooled_rows, dst.idx_pooled_rows) * (uint64_t) s.idx_dim * 4;
+    if (pooled > 0) cudaMemcpyAsync(dst.idx_pooled, src.idx_pooled, pooled, cudaMemcpyDeviceToDevice, cs);
+    cudaMemcpyAsync(dst.idx_block_pos, src.idx_block_pos, 4, cudaMemcpyDeviceToDevice, cs);
+}
+
+/// The GDN recurrence + conv history of every owned layer, as one D2D copy (the lane layout is identical).
+void copy_gdn_lane(float* dst, const float* src, int64_t gdn_alloc, uint64_t floats_per_layer, cudaStream_t cs) {
+    if (gdn_alloc > 0)
+        cudaMemcpyAsync(dst, src, (size_t) gdn_alloc * (size_t) floats_per_layer * 4,
+                        cudaMemcpyDeviceToDevice, cs);
 }
 
 }  // namespace
@@ -66,6 +175,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
+    // Opt-in loop lanes: ZERO with the default STRATA_FN_LOOP_LANES=0, so the default byte count is unchanged.
+    n += session_loop_lane_bytes(g, max_cells, q_n, gdn_n);
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
@@ -121,6 +232,66 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
+
+    // ---- OPT-IN PER-PASS LANES (STRATA_FN_LOOP_LANES=N) ----
+    // Carved LAST so every address above is exactly where it was when N=0.  The pinned host mirror and the
+    // QsaState arrays are host objects; the KV slices and GDN lanes themselves are inside `base`/`used`.
+    const uint64_t lane_bytes = session_loop_lane_bytes(g, max_cells, s.qsa_alloc, s.gdn_alloc);
+    auto free_lanes = [&]() {
+        if (s.loop_lanes != nullptr) {
+            for (int i = 0; i < s.loop_lane_count; ++i) {
+                LoopLaneState& ln = s.loop_lanes[i];
+                for (int64_t j = 0; ln.qsa != nullptr && j < s.qsa_alloc; ++j) {
+                    if (ln.qsa[j].host_step != nullptr) cudaFreeHost(ln.qsa[j].host_step);
+                    if (ln.qsa[j].host_pos != nullptr) cudaFreeHost(ln.qsa[j].host_pos);
+                }
+                delete[] ln.qsa;
+            }
+            delete[] s.loop_lanes;
+            s.loop_lanes = nullptr;
+        }
+        if (s.loop_pass_host != nullptr) {
+            cudaFreeHost(s.loop_pass_host);
+            s.loop_pass_host = nullptr;
+        }
+        s.loop_lane_count = 0;
+        s.loop_lane_bytes = 0;
+        s.loop_pass_idx = nullptr;
+    };
+    if (lane_bytes != 0) {
+        s.loop_lane_count = session_loop_lane_count();
+        s.loop_lane_cells = session_loop_lane_cells(max_cells);
+        s.loop_lane_bytes = lane_bytes;
+        s.loop_pass_idx = (int32_t*) take(LOOP_PASS_IDX_CARVE);
+        uint8_t* const lane_base = take(lane_bytes - LOOP_PASS_IDX_CARVE);
+        const uint64_t per_gdn = lane_gdn_bytes(g, s.gdn_alloc);
+        const uint64_t per_qsa = g.n_qsa_layers() > 0 ? lane_qsa_bytes(g, s.loop_lane_cells) : 0;
+        s.loop_lanes = new LoopLaneState[(size_t) s.loop_lane_count]();
+        for (int i = 0; i < s.loop_lane_count; ++i) {
+            LoopLaneState& ln = s.loop_lanes[i];
+            ln.pass = i;
+            uint8_t* const lb = lane_base + (uint64_t) i * (per_gdn + (uint64_t) s.qsa_alloc * per_qsa);
+            ln.gdn_state = per_gdn != 0 ? (float*) lb : nullptr;
+            for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+                if (ln.qsa == nullptr) ln.qsa = new QsaState[(size_t) s.qsa_alloc]();
+                // ring_cells = -1: the lane is fully resident and borrows the primary's rope table.  A failed
+                // allocation half-builds a state (qsa_state_init's own rule), so fail the session here too.
+                if (qsa_state_init(g, s.loop_lane_cells, lb + per_gdn + (uint64_t) j * per_qsa, ln.qsa[j],
+                                   &s.qsa_states[s.qsa_ord0], /*ring_cells=*/-1) == 0) {
+                    free_lanes();
+                    return 0;
+                }
+            }
+        }
+        if (host_alloc_guarded((void**) &s.loop_pass_host, sizeof(int32_t),
+                               cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            free_lanes();
+            return 0;
+        }
+        *s.loop_pass_host = 0;
+        cudaMemcpy(s.loop_pass_idx, s.loop_pass_host, sizeof(int32_t), cudaMemcpyHostToDevice);
+    }
+
     s.R = s.block.R;
     return used;
 }
@@ -131,6 +302,21 @@ void session_release(SessionState& s) {
             strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
             s.qsa_states[j].owns_rope = false;
         }
+    // Lanes borrow the rope above, so only their own pinned staging needs freeing.  The KV slices and GDN
+    // lanes live in the arena the caller frees after this call - do not touch them here.
+    for (int i = 0; s.loop_lanes != nullptr && i < s.loop_lane_count; ++i) {
+        LoopLaneState& ln = s.loop_lanes[i];
+        for (int64_t j = 0; ln.qsa != nullptr && j < s.qsa_alloc; ++j) {
+            if (ln.qsa[j].host_step != nullptr) { cudaFreeHost(ln.qsa[j].host_step); ln.qsa[j].host_step = nullptr; }
+            if (ln.qsa[j].host_pos != nullptr) { cudaFreeHost(ln.qsa[j].host_pos); ln.qsa[j].host_pos = nullptr; }
+        }
+        delete[] ln.qsa;
+        ln.qsa = nullptr;
+    }
+    delete[] s.loop_lanes;
+    s.loop_lanes = nullptr;
+    if (s.loop_pass_host != nullptr) { cudaFreeHost(s.loop_pass_host); s.loop_pass_host = nullptr; }
+    s.loop_pass_idx = nullptr;
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -165,6 +351,17 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    // The opt-in loop lanes start empty too, and the active pass goes back to 0.  All async, like the state above.
+    for (int i = 0; i < s.loop_lane_count; ++i) {
+        const LoopLaneState& ln = s.loop_lanes[i];
+        if (ln.gdn_state != nullptr)
+            cudaMemsetAsync(ln.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(ln.qsa[j], g, stream);
+    }
+    if (s.loop_lane_count > 0) {
+        *s.loop_pass_host = 0;
+        cudaMemsetAsync(s.loop_pass_idx, 0, sizeof(int32_t), cs);
+    }
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
@@ -174,6 +371,111 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+}
+
+// ================================ THE LOOP-LANE API ================================
+
+bool session_loop_lane_select(SessionState& s, int pass, void* stream, std::string& err) {
+    if (s.loop_lane_count == 0) {
+        // The default path has one implicit slot (the canonical state).  Accept only that slot as a no-op.
+        if (pass == 0) return true;
+        err = "session_loop_lane_select: loop lanes are disabled (STRATA_FN_LOOP_LANES=0); pass " +
+              std::to_string(pass) + " does not exist";
+        return false;
+    }
+    if (pass < 0 || pass >= s.loop_lane_count) {
+        err = "session_loop_lane_select: pass " + std::to_string(pass) + " outside 0.." +
+              std::to_string(s.loop_lane_count - 1);
+        return false;
+    }
+    // The pinned mirror is re-read from the fixed address by every replay/graph node.  No sync, no allocation.
+    *s.loop_pass_host = (int32_t) pass;
+    const cudaError_t e = cudaMemcpyAsync(s.loop_pass_idx, s.loop_pass_host, sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    if (e != cudaSuccess) {
+        err = std::string("session_loop_lane_select: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+bool session_loop_lane_snapshot(const ModelGeometry& g, SessionState& s, int src_pass, int dst_pass,
+                                void* stream, std::string& err) {
+    if (s.loop_lane_count <= 0) {
+        if (src_pass == kLoopPassCanonical && dst_pass == kLoopPassCanonical) return true;
+        err = "session_loop_lane_snapshot: loop lanes are disabled";
+        return false;
+    }
+    const auto valid = [&](int p) { return p == kLoopPassCanonical || (p >= 0 && p < s.loop_lane_count); };
+    if (!valid(src_pass) || !valid(dst_pass)) {
+        err = "session_loop_lane_snapshot: pass out of range (src " + std::to_string(src_pass) + ", dst " +
+              std::to_string(dst_pass) + ", lanes " + std::to_string(s.loop_lane_count) + ")";
+        return false;
+    }
+    if (src_pass == dst_pass) return true;
+
+    cudaStream_t cs = (cudaStream_t) stream;
+    const strata::kernels::QsaShapes sh = qsa_shapes(g);
+    float* const gd = dst_pass == kLoopPassCanonical ? s.gdn_state : s.loop_lanes[dst_pass].gdn_state;
+    const float* const gs = src_pass == kLoopPassCanonical ? s.gdn_state : s.loop_lanes[src_pass].gdn_state;
+    copy_gdn_lane(gd, gs, s.gdn_alloc, gdn_state_floats(g), cs);
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& srcq = src_pass == kLoopPassCanonical ? s.qsa_states[s.qsa_ord0 + j] : s.loop_lanes[src_pass].qsa[j];
+        QsaState& dstq = dst_pass == kLoopPassCanonical ? s.qsa_states[s.qsa_ord0 + j] : s.loop_lanes[dst_pass].qsa[j];
+        copy_qsa_persistent(srcq, dstq, sh, cs);
+    }
+    return true;
+}
+
+bool session_loop_lane_zero(const ModelGeometry& g, SessionState& s, void* stream, std::string& err) {
+    if (s.loop_lane_count <= 0) return true;   // nothing to zero; canonical is session_zero's job
+    if (s.loop_lanes == nullptr || s.loop_pass_host == nullptr || s.loop_pass_idx == nullptr) {
+        err = "session_loop_lane_zero: the lane carve is incomplete";
+        return false;
+    }
+    cudaStream_t cs = (cudaStream_t) stream;
+    for (int i = 0; i < s.loop_lane_count; ++i) {
+        const LoopLaneState& ln = s.loop_lanes[i];
+        if (ln.gdn_state != nullptr)
+            cudaMemsetAsync(ln.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(ln.qsa[j], g, stream);
+    }
+    *s.loop_pass_host = 0;
+    const cudaError_t e = cudaMemsetAsync(s.loop_pass_idx, 0, sizeof(int32_t), cs);
+    if (e != cudaSuccess) {
+        err = std::string("session_loop_lane_zero: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+// LoopCD-Hidden from a host TU: every operation below is a device kernel or a device-to-device copy on `stream`,
+// so the composition is capturable and never brings the hidden state back to the host.  `scratch` is [2][rows][cols].
+bool session_loopcd_extrapolate(const float* reference, float* hidden, int64_t rows, int64_t cols,
+                                float alpha, float eps, float* scratch, void* stream, std::string& err) {
+    if (rows <= 0 || cols <= 0 || reference == nullptr || hidden == nullptr || scratch == nullptr) {
+        err = "session_loopcd_extrapolate: invalid arguments";
+        return false;
+    }
+    const int64_t n = rows * cols;
+    cudaStream_t cs = (cudaStream_t) stream;
+    float* const h = scratch;             // the current pass' hidden, normalized in place
+    float* const r = scratch + n;         // the reference pass' hidden, normalized in place
+    cudaMemcpyAsync(h, hidden, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
+    cudaMemcpyAsync(r, reference, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
+    // r = rms_norm(reference), h = rms_norm(hidden): the two passes are put on the same RMS before extrapolation.
+    strata::kernels::rms_norm_weighted(r, nullptr, rows, cols, eps, cs);
+    strata::kernels::rms_norm_weighted(h, nullptr, rows, cols, eps, cs);
+    // r = -alpha*r; r += h  -> h_final - alpha*h_ref
+    strata::kernels::scale_inplace(r, -alpha, n, cs);
+    strata::kernels::add_inplace(r, h, n, cs);
+    // h = alpha*h_final; h += r -> (1+alpha)*h_final - alpha*h_ref = final + alpha*(final - reference)
+    strata::kernels::scale_inplace(h, alpha, n, cs);
+    strata::kernels::add_inplace(h, r, n, cs);
+    // the rsqrt/RMS match: re-normalize the extrapolated vector so the head sees the artifact's scale.
+    strata::kernels::rms_norm_weighted(h, nullptr, rows, cols, eps, cs);
+    cudaMemcpyAsync(hidden, h, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
+    return true;
 }
 
 /// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by
@@ -195,6 +497,15 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
         qsa_step_fill(q.host_step, pos, sh);
         for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
     }
+    // A lane is a real QsaState, so fill its pinned staging too: a loop-aware kernel reads the same step/pos_dev
+    // contract from the lane.  A looped driver can overwrite a single lane's pinned arrays before its replay (the
+    // addresses are fixed, which is what capture needs).  Nothing here runs when the opt-in lanes are off.
+    for (int i = 0; i < s.loop_lane_count; ++i)
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            QsaState& q = s.loop_lanes[i].qsa[j];
+            qsa_step_fill(q.host_step, pos, sh);
+            for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
+        }
 }
 
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,

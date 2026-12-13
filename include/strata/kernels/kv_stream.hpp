@@ -38,6 +38,14 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+    // STRATA_KV_SINK_PRECISION (gfx906, opt-in): extra always-resident FP16 overlay, in the SAME
+    // pinned device-mapped block as the three runs above.  These pointers are device-accessible
+    // UVA addresses, so the decoder reads the exact sink/recent cells without a copy.  Null in the
+    // default path; `present()` deliberately ignores them so no existing format check changes.
+    uint16_t* sink_k = nullptr;   ///< fp16 [sink_n][n_head_kv][head_dim], cells 0..sink_n-1
+    uint16_t* sink_v = nullptr;
+    uint16_t* ring_k = nullptr;   ///< fp16 [recent_n][n_head_kv][head_dim], slot = cell % recent_n
+    uint16_t* ring_v = nullptr;
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -45,7 +53,11 @@ struct KvHostPools {
 /// K8V4 (`--kv k8v4`: K as int8 codes + scales, V as rotated q4_0 - three runs, `k_q`, `k_scale`, `v_q4`).
 /// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)  kKvHybrid is 3, the number conversation snapshots
 /// already give K8V4.
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3,
+                      /// Sink-protected K8V4.  The state MASQUERADES as kKvHybrid for the block
+                      /// movers / snapshots (its middle runs are identical); this value is only
+                      /// used by the overlay-aware gather and by diagnostics.
+                      kKvSink = 4 };
 
 /// K8V4's halves as the single-format append kernels see them, so a hybrid layer's host copy (and the prompt path's
 /// staging pool) is written by the same calls that write its VRAM pools: K is "int8 whose V is K", V is "q4_0 whose
@@ -117,5 +129,37 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
+
+// ---- opt-in sink-protected precision (gfx906, STRATA_KV_SINK_PRECISION=1) ----
+// Declared here (rather than in layer.hpp) so both layer.cpp and qsa_prompt_attn.cu can reach the
+// overlay without changing the QsaState/QsaAttnPools layout.  Implemented in src/core/layer.cpp.
+inline constexpr int kKvSinkCells = 8;
+inline constexpr int kKvSinkRecent = 4096;
+
+/// Process-wide switch: true only on STRATA_HIP_GFX906 builds with STRATA_KV_SINK_PRECISION=1.
+bool kv_sink_precision_enabled();
+/// Pinned bytes the extra fp16 overlay needs for one layer.
+uint64_t kv_sink_overlay_bytes(const QsaShapes& s, int sink_n = kKvSinkCells,
+                               int recent_n = kKvSinkRecent);
+/// The overlay of a state, keyed by its unique `page_table` pointer (null when not a sink state).
+struct KvSinkView {
+    uint16_t* sink_k = nullptr;
+    uint16_t* sink_v = nullptr;
+    uint16_t* ring_k = nullptr;
+    uint16_t* ring_v = nullptr;
+    int sink_n = kKvSinkCells;
+    int recent_n = kKvSinkRecent;
+};
+const KvSinkView* kv_sink_view_for(const void* page_table);
+/// Called by qsa_state_init / zero with the state's unique page_table pointer as the key.
+void kv_sink_register(const void* page_table, const KvSinkView& v, bool rebuild);
+void kv_sink_unregister(const void* page_table);
+void kv_sink_mark_rebuild(const void* page_table);
+/// True exactly once after init / state zero / prompt, so qsa_kv_resolve rebuilds the overlay from
+/// the authoritative middle runs (the snapshot's own K/V bytes) before the first reader sees it.
+bool kv_sink_take_rebuild(const void* page_table);
+/// Host-side check (no sync; reads the pinned step buffer): a prompt jump or a rewind means a new
+/// prefix, so the overlay must be rebuilt.  Normal decode advances by a few cells and does not.
+bool kv_sink_overlay_stale(const void* page_table, int64_t n_kv);
 
 }  // namespace strata::kernels

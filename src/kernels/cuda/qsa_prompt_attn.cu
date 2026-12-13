@@ -11,6 +11,12 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#if defined(STRATA_HIP_GFX906)
+#include "strata/kernels/kv_stream.hpp"
+// engine/src/kernels/cuda is on the gfx906 include path.  The sink-protected prompt path gathers the
+// mixed KV into FP16 scratch and reuses qsa_attend_step, so no tensor-core kernel changes are needed.
+#include "kv_sink_precision_gfx906.hip.h"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2471,9 +2477,58 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 bool qsa_prompt_attn_gfx906(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                             int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 #endif
+#if defined(STRATA_HIP_GFX906)
+// Opt-in STRATA_KV_SINK_PRECISION: K1 only takes plain FP16 K/V pools, so the mixed sink/middle
+// cache is gathered into FP16 scratch one query at a time and fed to the existing qsa_attend_step.
+// This is the correctness path (slower than K1); it is never reached when the switch is off.
+// The scratch is allocated once outside a graph - the prompt path is not captured - and reused.
+static bool kvs_prompt_attn_batch_sink(const float* q, const QsaAttnPools& pools,
+                                       const int32_t* ids, const int32_t* steps, int64_t cap,
+                                       const QsaShapes& s, float* attn, int64_t n_q, void* stream,
+                                       const KvSinkView& view) {
+    const size_t plane = (size_t) cap * s.n_head_kv * s.head_dim;
+    const size_t need = plane * 2 * sizeof(uint16_t);
+    static uint16_t* scratch = nullptr;
+    static size_t have = 0;
+    if (scratch == nullptr || have < need) {
+        if (scratch != nullptr) hipFree(scratch);
+        if (hipMalloc(&scratch, need) != hipSuccess) { scratch = nullptr; have = 0; return false; }
+        have = need;
+    }
+    KvHostPools host;
+    host.sink_k = view.sink_k; host.sink_v = view.sink_v;
+    host.ring_k = view.ring_k; host.ring_v = view.ring_v;
+    host.k_q = const_cast<int8_t*>(pools.k_q); host.k_scale = const_cast<uint16_t*>(pools.k_scale); host.v_q4 = const_cast<uint8_t*>(pools.v_q4);
+    kvs906::KvSinkLayout L;
+    L.sink_n = view.sink_n; L.recent_n = view.recent_n;
+    L.head_dim = (int32_t) s.head_dim; L.n_head_kv = (int32_t) s.n_head_kv;
+    L.page_size = (int32_t) s.page_size;
+    const int64_t z = s.n_head * s.head_dim;
+    // The prompt append (prefill.cpp) writes the authoritative middle runs directly; bring the
+    // fp16 overlay in sync before each query attends (its recent window starts one cell later).
+    for (int64_t t = 0; t < n_q; ++t) {
+        kvs906::kvs_rebuild_overlay(host, steps + t * kStepCount, L, stream);
+        kvs906::kvs_gather_sink_step(host, pools.page_table, ids + t * cap,
+                                     steps + t * kStepCount, cap, L,
+                                     scratch, scratch + plane, stream);
+        qsa_attend_step(q + t * z, scratch, scratch + plane,
+                        steps + t * kStepCount, cap, s, attn + t * z, nullptr, stream);
+    }
+    return true;
+}
+#endif
+
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+#if defined(STRATA_HIP_GFX906)
+    if (kv_sink_precision_enabled()) {
+        const KvSinkView* view = kv_sink_view_for(pools.page_table);
+        if (view != nullptr && view->sink_k != nullptr && pools.k_q != nullptr &&
+            pools.k_scale != nullptr && pools.v_q4 != nullptr && cap > 0 && ids && steps)
+            return kvs_prompt_attn_batch_sink(q, pools, ids, steps, cap, s, attn, n_q, stream, *view);
+    }
+#endif
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
         // no cp.async, so it runs the v1 kernel (launch<1>, same accuracy, another summation order).  An older card
