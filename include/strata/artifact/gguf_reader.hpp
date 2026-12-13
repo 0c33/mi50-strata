@@ -705,7 +705,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         bool required;
     };
     const Key keys[] = {
-        {"block_count", &core::ModelGeometry::n_layers, true},
         {"embedding_length", &core::ModelGeometry::n_embd, true},
         {"expert_count", &core::ModelGeometry::n_expert, true},
         {"expert_used_count", &core::ModelGeometry::n_expert_used, true},
@@ -728,6 +727,33 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+
+    // block_count is the trunk plus any in-file MTP blocks (blk.40 for Qwen4): read it and the MTP count
+    // separately, then the trunk is what the kernels are compiled for.  A file with no nextn_predict_layers
+    // (Flash-Next) keeps its whole block_count as the trunk.
+    int64_t block_count = g.n_layers;
+    {
+        const MetaValue* v = f.get(p + "block_count");
+        if (!v) return err = std::string("missing ") + p + "block_count";
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL) {
+            return err = p + "block_count" + " is not an integer";
+        }
+        if ((int64_t) v->u <= 0) {
+            return err = p + "block_count" + " = " + std::to_string((int64_t) v->u) + ", it must be positive";
+        }
+        block_count = (int64_t) v->u;
+    }
+    int64_t mtp_layers = 0;
+    {
+        const MetaValue* v = f.get(p + "nextn_predict_layers");
+        if (v && v->is_num() && v->type != MetaType::F32 && v->type != MetaType::F64 && v->type != MetaType::BOOL)
+            mtp_layers = (int64_t) v->u;
+    }
+    if (mtp_layers < 0 || mtp_layers >= block_count)
+        return err = p + "nextn_predict_layers = " + std::to_string(mtp_layers) +
+                     ", not smaller than block_count = " + std::to_string(block_count);
+    g.n_layers = block_count - mtp_layers;
+    g.n_mtp_layers = mtp_layers;
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -766,9 +792,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+        // The list covers every block in the file (the trunk plus any in-file MTP blocks): the MTP entry is
+        // the draft layer's own pooling ratio and is not the kernels' business (the draft is an attention
+        // layer of its own, split like the trunk's).
+        const int64_t blocks = g.n_layers + g.n_mtp_layers;
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) blocks || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(blocks) +
+                   " blocks";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.

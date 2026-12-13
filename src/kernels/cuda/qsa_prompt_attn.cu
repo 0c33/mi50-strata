@@ -29,7 +29,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
+constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;   // query heads per KV head
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
 #ifndef D1_CH
 #define D1_CH 32
@@ -2593,7 +2593,7 @@ namespace k1 {
 
 typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
 constexpr int HD = 256;       // head dim
-constexpr int G = 12;         // query heads per KV head
+constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;   // query heads per KV head
 constexpr int CT = 64;        // cells per tile (= lanes of a wave)
 constexpr int THREADS = 256;  // 4 waves
 constexpr int kStepCount = 4, kStepWidth = 3;

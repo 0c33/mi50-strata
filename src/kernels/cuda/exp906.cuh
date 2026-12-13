@@ -214,7 +214,7 @@ __device__ __forceinline__ void slice_dot(const Raw& r0, const Raw& r1, const in
     }
 }
 
-constexpr int NE = 2560, NF = 640;          // the model's geometry (checked by the launcher)
+constexpr int NE = 2048, NF = 512;          // the model's geometry (checked by the launcher)
 constexpr int GU_RB = 32;                   // gate/up rows per block: 32 rows x 8 lanes
 constexpr int D_RB = 64;                    // down rows per block: 64 rows x 4 lanes
 

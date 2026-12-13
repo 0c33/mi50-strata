@@ -60,8 +60,13 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
-    if (family == strata::ModelFamily::Qwen35Moe) {
+    // An in-file MTP block is not a Qwen3.6-only thing: Qwen4-35B-A3B (`qwen4exp`, released 2026-12-03) carries
+    // its single MTP layer as blk.<block_count-1>, announced by the same key.  Flash-Next files do not carry the
+    // key, so n_mtp_layers stays 0 there.  Only a build whose compiled shape has an in-file MTP block (q4_lite) reads
+    // it for qwen4exp; every other shape keeps the code it had.
+    if (family == strata::ModelFamily::Qwen35Moe || kCompiledGeometry.n_mtp_layers > 0)
         num("nextn_predict_layers", g.n_mtp_layers);
+    if (family == strata::ModelFamily::Qwen35Moe) {
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
@@ -124,7 +129,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {
@@ -133,6 +137,17 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
                           (long long) f.got, (long long) f.want);
             return buf;
         }
+    // n_mtp_layers is file layout, not a kernel shape, where the compiled shape has an in-file MTP block (q4_lite): a
+    // trunk view (no in-file MTP block) and the published file (blk.40) are the same 40-layer model and both run there.
+    // Every other shape still compares it, as before.
+    if constexpr (kCompiledGeometry.n_mtp_layers == 0) {
+        if (g.n_mtp_layers != c.n_mtp_layers) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %lld", "the in-file MTP layers",
+                          (long long) g.n_mtp_layers, (long long) c.n_mtp_layers);
+            return buf;
+        }
+    }
     return {};
 }
 
@@ -211,8 +226,17 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
         add("nextn.eh_proj.weight", {2 * N, N});
         add("nextn.enorm.weight", {N});
-        add("nextn.hnorm.weight", {N});
-        add("nextn.shared_head_norm.weight", {N});
+        if (g.has_hyper_connections()) {
+            // qwen4exp (Qwen4-35B-A3B): the MTP block's head is hyper-connected like the trunk's
+            const int64_t H = g.hc_dim();
+            add("nextn.hnorm.weight", {H});
+            add("nextn.hc_head_norm.weight", {H});
+            add("nextn.hc_head_down.weight", {H, g.hc_lr});
+            add("nextn.hc_head_up.weight", {g.hc_lr, H});
+        } else {
+            add("nextn.hnorm.weight", {N});
+            add("nextn.shared_head_norm.weight", {N});
+        }
     }
     return t;
 }

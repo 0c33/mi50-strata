@@ -1,5 +1,5 @@
-// router906.cuh - 2026-11-11 (Strata on 2x MI50, gfx906): the MoE router GEMV of a decode window, logits[t][512] =
-// W[512][2560] (bf16) . x[t][2560] (fp32), for 1..8 tokens.  Included by native_bf16.cu inside its anonymous namespace.
+// router906.cuh - 2026-11-11 (Strata on 2x MI50, gfx906): the MoE router GEMV of a decode window, logits[t][256] =
+// W[256][2048] (bf16) . x[t][2048] (fp32), for 1..8 tokens.  Included by native_bf16.cu inside its anonymous namespace.
 // Opt-in: STRATA_ROUTER906=1.
 //
 // Why: the stock bf16 GEMV launches one 256-thread block per output row (512 blocks of 5 KB each, a block reduction per
@@ -11,7 +11,7 @@
 
 namespace router906 {
 
-constexpr int NI = 2560, NO = 512, CH = NI / 8 / 64;   // 5 chunks of 8 per lane
+constexpr int NI = 2048, NO = 256, CH = NI / 8 / 64;   // 4 chunks of 8 per lane
 
 template <int CTRL>
 __device__ __forceinline__ float dpp(float v) {

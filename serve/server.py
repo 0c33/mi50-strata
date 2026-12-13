@@ -10273,7 +10273,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family(svc.model_arch if svc.model_arch == "deepseek41" else None)
+        svc.set_family({"deepseek41": "deepseek41", "qwen4exp": "qwen4"}.get(svc.model_arch))
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

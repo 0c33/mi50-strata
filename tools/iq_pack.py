@@ -223,6 +223,51 @@ def tensor_bytes(mm, g, t) -> np.ndarray:
 def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
+# Qwen4 (qwen4exp) files pack several projections into ONE tensor; the engine reads them separate.  The split is
+# along the ne1 (row) axis: the name lists the pieces in the order they sit in the tensor (the reference
+# implementation creates them in that order).  {suffix: [(split_suffix, first_row, last_row), ...]}
+COMBINED_SPLITS = {
+    "attn_qkv_gate.weight": [("attn_qkv.weight", 0, 8192), ("attn_gate.weight", 8192, 12288)],
+    "ssm_beta_alpha.weight": [("ssm_beta.weight", 0, 32), ("ssm_alpha.weight", 32, 64)],
+    "hc_attn_down_inject.weight": [("hc_attn_down.weight", 0, 256), ("hc_attn_inject.weight", 256, 260)],
+    "hc_ffn_down_inject.weight": [("hc_ffn_down.weight", 0, 256), ("hc_ffn_inject.weight", 256, 260)],
+}
+
+
+def expand_combined(model):
+    """model.where, with any combined tensor expanded into one entry per piece.
+
+    Returns [(name, g, t, mm, p, native, ne0, ne1, raw_slice)] where `name` is the engine's name for the piece
+    and `raw_slice` is (start_row, end_row) or None for an uncombined tensor.  The raw bytes are read in the
+    caller (tensor_bytes), sliced to the piece's rows."""
+    out = []
+    for name, (g, t, mm, p) in model.where.items():
+        if is_expert(t.name) or t.name in NOT_IN_PACK:
+            continue
+        short = re.sub(r"^blk\.\d+\.", "", t.name)
+        splits = COMBINED_SPLITS.get(short)
+        if splits is None:
+            out.append((t.name, g, t, mm, p, False, int(t.shape[0]),
+                        int(t.shape[1]) if len(t.shape) > 1 else 0, None))
+            continue
+        n_rows = int(t.shape[1])
+        for suffix, r0, r1 in splits:
+            piece_name = t.name[:len(t.name) - len(short)] + suffix
+            out.append((piece_name, g, t, mm, p, True, int(t.shape[0]), r1 - r0, (r0, r1)))
+    return out
+
+
+def piece_bytes(mm, g, t, slice_):
+    """The raw bytes of one piece of a combined tensor (or of an uncombined one)."""
+    n = t.expected_bytes()
+    full = mm[g.data_start + t.offset: g.data_start + t.offset + n]
+    if slice_ is None:
+        return full
+    r0, r1 = slice_
+    n_rows = int(t.shape[1])
+    row_bytes = n // n_rows
+    return full[r0 * row_bytes: r1 * row_bytes]
+
 
 def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
@@ -276,9 +321,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     todo, problems = [], []
-    for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
-            continue
+    for name, g, t, mm, p, combined, ne0, ne1, slice_ in expand_combined(model):
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
@@ -289,7 +332,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
         if t.type_name not in FLOAT and not native and not compat_bf16:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        todo.append((name, g, t, mm, p, native, ne0, ne1, slice_))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -301,14 +344,12 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+        for name, g, t, mm, p, native, ne0, ne1, slice_ in todo:
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
-            raw = tensor_bytes(mm, g, t)
+            raw = piece_bytes(mm, g, t, slice_)
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -325,7 +366,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
