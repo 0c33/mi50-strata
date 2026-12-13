@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "hy4_io.h"
+#include "hy4_numa1_hugepage.h"
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1630,26 +1631,54 @@ struct CpuExperts::Impl {
         if (!arena) { err = "VirtualAlloc failed for expert arena"; return false; }
         if (want_lock) locked = VirtualLock(arena, bytes) != 0;
 #else
-        const size_t HP = 2u << 20;
-        arena_map_size = bytes + HP;
-        void* p = mmap(nullptr, arena_map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) { err = "mmap failed for expert arena (" + std::to_string(bytes >> 20) + " MiB)"; return false; }
-        arena_base = p;
-        uint8_t* a = (uint8_t*)(((uintptr_t)p + HP - 1) & ~(uintptr_t)(HP - 1));
+        // HY4_NUMA1_STRICT (guarded, OFF by default): bind the whole host-expert arena to NUMA node 1
+        // with a strict MPOL_BIND and back it with real 2 MiB hugepages where the pool allows.  With the
+        // switch off this block is skipped and the first-touch path below is byte-identical to release.
+        bool strict_arena = false;
+        hy4::numa1::Result nr;
+        if (hy4::numa1::mode() != hy4::numa1::Mode::Off) {
+            if (numa0_region > 0) {
+                std::fprintf(stderr, "[cpuexp] numa: HY4_NUMA1_STRICT ignored: HY4_NUMA0_GB splits the arena between nodes 0 and 1\n");
+            } else {
+                nr = hy4::numa1::alloc(bytes);
+                strict_arena = nr.ptr && (nr.bound || hy4::numa1::mode() == hy4::numa1::Mode::BestEffort);
+                if (strict_arena) {
+                    arena_base = nr.ptr;
+                    arena = (uint8_t*)nr.ptr;
+                    arena_map_size = nr.map_bytes;
+                    std::fprintf(stderr, "[cpuexp] numa: strict node-1 expert arena %.2f GB on %s (%s)\n", bytes / 1e9,
+                                 nr.huge ? "2 MiB hugepages" : "4 KiB pages + MADV_HUGEPAGE", nr.detail.c_str());
+                } else if (hy4::numa1::mode() == hy4::numa1::Mode::Require) {
+                    err = "HY4_NUMA1_STRICT=2: cannot bind expert arena to node 1 with 2 MiB hugepages: " + nr.detail;
+                    return false;
+                } else {
+                    std::fprintf(stderr, "[cpuexp] numa: strict node-1 arena unavailable (%s); using first-touch path\n", nr.detail.c_str());
+                }
+            }
+        }
+        if (!strict_arena) {
+            const size_t HP = 2u << 20;
+            arena_map_size = bytes + HP;
+            void* p = mmap(nullptr, arena_map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) { err = "mmap failed for expert arena (" + std::to_string(bytes >> 20) + " MiB)"; return false; }
+            arena_base = p;
+            uint8_t* a = (uint8_t*)(((uintptr_t)p + HP - 1) & ~(uintptr_t)(HP - 1));
 #ifdef MADV_HUGEPAGE
-        madvise(a, bytes, MADV_HUGEPAGE);
+            madvise(a, bytes, MADV_HUGEPAGE);
 #endif
-        arena = a;
+            arena = a;
+        }
 #if defined(__linux__) && defined(SYS_mbind)
-        if (numa0_region > 0 && numa0_region <= bytes) {  // bind before the first touch (reader threads, mlock)
+        if (!strict_arena && numa0_region > 0 && numa0_region <= bytes) {  // bind before the first touch (reader threads, mlock)
             const unsigned long m0 = 1ul, m1 = 2ul;
-            const long r0 = syscall(SYS_mbind, (void*)a, numa0_region, 2 /*MPOL_BIND*/, &m0, 64ul, 0u);
-            const long r1 = (bytes > numa0_region) ? syscall(SYS_mbind, (void*)(a + numa0_region), bytes - numa0_region, 2, &m1, 64ul, 0u) : 0;
+            const long r0 = syscall(SYS_mbind, (void*)arena, numa0_region, 2 /*MPOL_BIND*/, &m0, 64ul, 0u);
+            const long r1 = (bytes > numa0_region) ? syscall(SYS_mbind, (void*)(arena + numa0_region), bytes - numa0_region, 2, &m1, 64ul, 0u) : 0;
             std::fprintf(stderr, "[cpuexp] numa: arena %.2f GB bound to node 0 (%s), %.2f GB to node 1 (%s)\n", numa0_region / 1e9,
                          r0 == 0 ? "ok" : std::strerror(errno), (bytes - numa0_region) / 1e9, r1 == 0 ? "ok" : std::strerror(errno));
         }
 #endif
-        if (want_lock) locked = mlock(arena, bytes) == 0;  // best effort (RLIMIT_MEMLOCK)
+        // hugetlb pages are pinned by the pool; mlock on them is needless and often refused
+        if (want_lock && !(strict_arena && nr.huge)) locked = mlock(arena, bytes) == 0;  // best effort (RLIMIT_MEMLOCK)
 #endif
         return true;
     }

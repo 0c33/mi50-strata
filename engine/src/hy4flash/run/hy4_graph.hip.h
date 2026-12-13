@@ -20,6 +20,7 @@
 
 #include "hy4_cpu_experts.h"
 #include "hy4_engram.h"
+#include "hy4_numa1_hugepage.h"
 #include "hy4_gpu_model.hip.h"
 #include "strata/core/volta_forever.hpp"
 #include "hy4_indexer.hip.h"
@@ -333,6 +334,10 @@ public:
     size_t pf_cap = 0;
     uint8_t* d_scratch[2] = {nullptr, nullptr};
     uint8_t* h_bounce[2] = {nullptr, nullptr};    // 2 x cap pinned host bounce ring (used when arena is not pinned or for active-expert gather)
+    // HY4_NUMA1_STRICT staging ring: 2 MiB hugepage + mbind(node 1) mapping registered with the GPU for DMA.
+    // Non-null only for the opt-in path; the default hipHostMalloc ring leaves these empty.
+    void* h_bounce_map[2] = {nullptr, nullptr};
+    size_t h_bounce_map_bytes[2] = {0, 0};
     ExpertDev* d_pf_dyn_table[2] = {nullptr, nullptr};
     ExpertDev* h_pf_dyn_table[2] = {nullptr, nullptr};  // persistent pinned host mirror for pf_use_gather async H2D
     bool pf_bounce = false;
@@ -568,6 +573,19 @@ public:
     bool pf_active(int T) const { return pf_stream && T >= pf_min_T; }
     bool pf_use_gather(int T) const { return pf_stream && T >= pf_min_T && T < pf_gather_max_T && h_bounce[0] != nullptr; }
 
+    // Free one staging slot whichever allocator made it.  Used by allocation rollback and by ~Runner().
+    void pf_bounce_free(int b) {
+        if (h_bounce_map[b]) {
+            if (h_bounce[b]) (void)hipHostUnregister(h_bounce_map[b]);
+            hy4::numa1::free(h_bounce_map[b], h_bounce_map_bytes[b]);
+            h_bounce_map[b] = nullptr;
+            h_bounce_map_bytes[b] = 0;
+        } else if (h_bounce[b]) {
+            (void)hipHostFree(h_bounce[b]);
+        }
+        h_bounce[b] = nullptr;
+    }
+
     void pf_pack_kick(int k) {
         if (!pf_bounce || k < 0 || k >= pf_nseq) return;
         const int b = k % pf_nbuf;
@@ -768,14 +786,40 @@ public:
             return;
         }
         pf_cap = cap;
-        // Allocate pinned bounce ring first (stepping down cap on Windows WDDM / Job commit limits instead of failing)
+        // Allocate pinned bounce ring first (stepping down cap on Windows WDDM / Job commit limits instead of failing).
+        // HY4_NUMA1_STRICT (guarded, OFF by default): bind the ring to NUMA node 1 on real 2 MiB hugepages
+        // and register that mapping for DMA.  Best effort falls back to hipHostMalloc; require disables streaming.
+        const hy4::numa1::Mode n1mode = hy4::numa1::mode();
         bool bounce_ok = true;
         while (cap >= ((size_t)64 << 20)) {
             bounce_ok = true;
             for (int b = 0; b < pf_nbuf; ++b) {
+                if (n1mode != hy4::numa1::Mode::Off && pf_bounce) {
+                    hy4::numa1::Result nr = hy4::numa1::alloc(cap);
+                    if (nr.ptr && (nr.bound || n1mode == hy4::numa1::Mode::BestEffort) &&
+                        hipHostRegister(nr.ptr, cap, 0) == hipSuccess) {
+                        h_bounce[b] = (uint8_t*)nr.ptr;
+                        h_bounce_map[b] = nr.ptr;
+                        h_bounce_map_bytes[b] = nr.map_bytes;
+                        if (b == 0)
+                            fprintf(stderr, "[hybrid] strict node-1 PCIe staging ring: %d x %.0f MiB on %s (%s)\n", pf_nbuf,
+                                    cap / 1048576.0, nr.huge ? "2 MiB hugepages" : "4 KiB pages", nr.detail.c_str());
+                        continue;
+                    }
+                    (void)hipGetLastError();
+                    if (nr.ptr && nr.bound) nr.detail = "hipHostRegister refused the mapping";
+                    hy4::numa1::free(nr.ptr, nr.map_bytes);
+                    if (n1mode == hy4::numa1::Mode::Require) {
+                        fprintf(stderr, "[hybrid] HY4_NUMA1_STRICT=2: cannot bind PCIe staging ring to node 1: %s\n",
+                                nr.detail.empty() ? "hipHostRegister refused the mapping" : nr.detail.c_str());
+                        for (int j = 0; j < b; ++j) pf_bounce_free(j);
+                        bounce_ok = false;
+                        break;
+                    }
+                }
                 if (hipHostMalloc((void**)&h_bounce[b], cap, hipHostMallocDefault) != hipSuccess) {
                     (void)hipGetLastError();
-                    for (int j = 0; j < b; ++j) { hipHostFree(h_bounce[j]); h_bounce[j] = nullptr; }
+                    for (int j = 0; j < b; ++j) pf_bounce_free(j);
                     bounce_ok = false;
                     break;
                 }
@@ -1415,6 +1459,8 @@ public:
         hyb_async_stop();
         cg_clear();
         destroy_peer_runs();
+        pf_pool.wait();  // no pack worker may still be writing a bounce slot when it is released
+        for (int b = 0; b < 2; ++b) pf_bounce_free(b);  // frees the strict node-1 ring too (hipHostUnregister + munmap)
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
         if (h_hyb_pack) { (void)hipHostFree(h_hyb_pack); h_hyb_pack = nullptr; }
     }
@@ -1422,6 +1468,8 @@ public:
     ~Runner() {
         hyb_async_stop();
         destroy_peer_runs();
+        pf_pool.wait();  // no pack worker may still be writing a bounce slot when it is released
+        for (int b = 0; b < 2; ++b) pf_bounce_free(b);  // frees the strict node-1 ring too (hipHostUnregister + munmap)
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
         if (h_hyb_pack) { (void)hipHostFree(h_hyb_pack); h_hyb_pack = nullptr; }
     }
