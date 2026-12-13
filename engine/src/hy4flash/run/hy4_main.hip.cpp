@@ -10,6 +10,7 @@
 
 #include "hy4_graph.hip.h"
 #include "hy4_spec.hip.h"
+#include "hy4_b6_drafter.hip.h"  // opt-in --draft b6 (S_K repack of AngelSlim/Hy4-flash-DFly2-B6)
 #include "hy4_serve.hip.h"
 #include "strata/core/volta_forever.hpp"
 #if defined(__linux__) && !HY4_CUDA
@@ -360,7 +361,8 @@ int main(int argc, char** argv) {
     int gpu = -1;
     std::string gpus_csv = getenv("HY4_GPUS") ? getenv("HY4_GPUS") : "";
     std::string layer_split = getenv("HY4_LAYER_SPLIT") ? getenv("HY4_LAYER_SPLIT") : "";
-    std::string draft = "auto";  // auto: dfly2 under --serve (when the file carries the drafter), off for the CLI runs (gates / benches); "off" and "dfly2" force
+    std::string draft = "auto";  // auto: dfly2 under --serve (when the file carries the drafter), off for the CLI runs (gates / benches); "off", "dfly2" and "b6" force
+    std::string b6_model = getenv("HY4_B6_MODEL") ? getenv("HY4_B6_MODEL") : "";  // --b6-model FILE.b6sk
     SpecCfg scfg;
     SampleOpts cli_samp;
     int tail_skip_arg = 0;  // opt-in only (0 = OFF by default)
@@ -404,6 +406,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpus" || a == "--devices") gpus_csv = nxt();
         else if (a == "--layer-split") layer_split = nxt();
         else if (a == "--draft") draft = nxt();
+        else if (a == "--b6-model") b6_model = nxt();
         else if (a == "--dfly-override") dfly_override = nxt();
         else if (a == "--spec-k") scfg.K = atoi(nxt().c_str());
         else if (a == "--spec-fixed") scfg.adaptive = false;
@@ -547,8 +550,8 @@ int main(int argc, char** argv) {
             fflush(stdout);
             return 2;
         }
-        if (draft != "off" && draft != "dfly2" && draft != "auto") {
-            printf("ERR --draft %s: expected off, dfly2 or auto\n", draft.c_str());
+        if (draft != "off" && draft != "dfly2" && draft != "b6" && draft != "auto") {
+            printf("ERR --draft %s: expected off, dfly2, b6 or auto\n", draft.c_str());
             fflush(stdout);
             return 2;
         }
@@ -567,6 +570,7 @@ int main(int argc, char** argv) {
         so.cc_min = cc_min;
         so.tail_skip = tail_skip_arg;
         so.draft = draft;
+        so.b6_model = b6_model;
         so.dfly_override = dfly_override;
         so.vision = vision_path;  // HY4-VISION
         so.image_max_pixels = image_max_pixels;
@@ -697,8 +701,8 @@ int main(int argc, char** argv) {
     r.prof = prof;
     r.prof2 = prof2;
     r.tail_skip = tail_skip_arg;
-    r.det_mix = det_flag || draft == "dfly2";
-    const bool spec_mode = draft == "dfly2" && gen > 0 && !alloc_only;
+    r.det_mix = det_flag || draft == "dfly2" || draft == "b6";
+    const bool spec_mode = (draft == "dfly2" || draft == "b6") && gen > 0 && !alloc_only;
     std::string err;
     if (!r.init(no_engram ? std::string() : engram, err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
@@ -714,6 +718,15 @@ int main(int argc, char** argv) {
             fprintf(stderr, "dfly2: %s\n", err.c_str());
             return 1;
         }
+    }
+    std::unique_ptr<b6::Drafter> b6df;
+    if (draft == "b6") {
+        { int bd = r.g.primary_gpu; if (const char* e = std::getenv("HY4_B6_DEV")) bd = std::atoi(e); b6df.reset(new b6::Drafter(r, b6_model, bd)); }
+        if (!b6df->init(err)) {
+            fprintf(stderr, "b6: %s\n", err.c_str());
+            return 1;
+        }
+        b6df->rv = scfg.rv;
     }
     // HY4-VISION: pictures of an offline run (--images): encode them now, the runner hooks do the rest
     VisionEncoder venc;
@@ -769,6 +782,7 @@ int main(int argc, char** argv) {
             int first = (all_logits && !spec_mode) ? 0 : T - 1;
             r.head(T, first);
             if (df.ok) df.snap_h(T - first - 1);
+            if (b6df && b6df->ok) b6df->snap_h(T - first - 1);
             HCK(hipStreamSynchronize(r.st)); r.pflush();
             int n = T - first;
             hl.resize((size_t)n * V);
@@ -911,7 +925,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (ab_rounds > 0 && spec_mode) {
+    if (ab_rounds > 0 && spec_mode && draft == "dfly2") {
         r.vcache_flush();
         r.vcache_frozen = true;  // both plain and dfly2 rounds share the identical prompt-adapted VRAM expert cache for exact 256/256 comparison
         // DFly2 off vs on from ONE prefill: each mode starts from the resident prompt state (the last prefill chunk is re-run, which rebuilds the logits, h_final and the key-list capture;
@@ -989,7 +1003,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             }
         }
-    } else if (spec_mode) {
+    } else if (spec_mode && draft == "dfly2") {
         Spec sp(r, df, scfg);
         sp.want_margin = want_margins;
         std::string gen_ids, finish, e2;
@@ -1015,6 +1029,22 @@ int main(int argc, char** argv) {
             std::ofstream fh(out_dir + "/hashes.txt");
             for (uint64_t hv : sp.hsh) fh << std::hex << hv << '\n';
         }
+    } else if (spec_mode && draft == "b6") {
+        Spec<b6::Drafter> sp(r, *b6df, scfg);
+        std::string gen_ids, finish, e2;
+        int made = 0;
+        std::mt19937_64 cli_rng(cli_samp.seed ? cli_samp.seed : 20261120ULL);
+        const SampleOpts* sptr = (!cli_samp.greedy() || cli_samp.penalties()) ? &cli_samp : nullptr;
+        const double t1 = now_s();
+        sp.run(tok, gen, max_ctx, r.c.eos, -1, [&](int t) { gen_ids += std::to_string(t) + " "; return true; }, finish, e2, made, sptr, sptr ? &cli_rng : nullptr);
+        const double td = now_s() - t1;
+        if (finish == "error") { fprintf(stderr, "spec b6: %s\n", e2.c_str()); return 1; }
+        printf("generated ids: %s\n", gen_ids.c_str());
+        fprintf(stderr, "[decode] %d tokens in %.2f s = %.2f tok/s (spec b6, finish %s)\n", made, td, made / td, finish.c_str());
+        sp.report(stderr, td * 1000.0);
+        r.pacc_report("spec total (all steps)", 1);
+        std::ofstream f(out_dir + "/gen_ids.txt");
+        f << gen_ids << "\n";
     } else if (gen > 0) {
         int next = 0;
         {

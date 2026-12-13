@@ -36,6 +36,7 @@
 
 #include "hy4_graph.hip.h"
 #include "hy4_spec.hip.h"
+#include "hy4_b6_drafter.hip.h"  // opt-in --draft b6
 #include "hy4_convcache.h"
 
 namespace hy4 {
@@ -51,7 +52,8 @@ struct ServeOpts {
     double cc_gib = 40.0;    // --conversation-cache-gib
     int cc_min = 1024;       // --conversation-cache-min-tokens
     int tail_skip = 0;  // opt-in only (0 = OFF by default)
-    std::string draft = "auto";  // auto = dfly2 when the file carries the drafter; off; dfly2 (error without it)
+    std::string draft = "auto";  // auto = dfly2 when the file carries the drafter; off; dfly2; b6 (error without it)
+    std::string b6_model;        // --b6-model FILE.b6sk, required when draft == "b6"
     std::string dfly_override;   // optional flat DFLYOVR1 or DFOV0001 binary overriding model.dfly_layers.* in VRAM
     SpecCfg spec;
     std::string vision;                   // HY4-VISION: path of Hy4-Flash-Vision.strata (--vision); empty = text only, GENI is refused
@@ -317,8 +319,23 @@ inline int hy4_serve_main(const ServeOpts& o) {
         return 1;
     }
     DFly2 df(r);
+    std::unique_ptr<b6::Drafter> b6df;
     bool use_spec = false;
-    if (o.draft != "off") {
+    if (o.draft == "b6") {
+        if (o.b6_model.empty()) {
+            proto("ERR --draft b6 needs --b6-model FILE.b6sk");
+            return 1;
+        }
+        b6df.reset(new b6::Drafter(r, o.b6_model, o.primary_gpu));
+        if (b6df->init(err)) {
+            b6df->rv = o.spec.rv;
+            use_spec = true;
+            r.det_mix = true;
+        } else {
+            proto("ERR b6: %s", err.c_str());
+            return 1;
+        }
+    } else if (o.draft != "off") {
         if (r.Tc < 8) {
             if (o.draft == "dfly2") {
                 fprintf(stderr, "[dfly2] chunk %d < 8; starting without drafter\n", r.Tc);
@@ -337,8 +354,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
         }
     }
-    std::unique_ptr<Spec> spec;
-    if (use_spec) spec.reset(new Spec(r, df, o.spec));
+    std::unique_ptr<ISpec> spec;
+    if (use_spec && b6df) spec.reset(new Spec<b6::Drafter>(r, *b6df, o.spec));
+    else if (use_spec) spec.reset(new Spec<DFly2>(r, df, o.spec));
 #ifdef STRATA_HY4_DISTRIBUTED
     if (o.remote_experts) o.remote_experts->start(r.Tc);
 #endif
@@ -367,7 +385,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     const bool reuse = o.session_reuse || cc.on;
     bool dirty = false;
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
-          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
+          reuse ? 1 : 0, use_spec ? (b6df ? "b6" : "dfly2") : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -511,7 +529,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (done > start) dirty = true;
             if (last) {
                 r.head(T, T - 1);
-                if (use_spec) df.snap_h(0);
+                if (use_spec && b6df) b6df->snap_h(0);
+                else if (use_spec) df.snap_h(0);
             }
             HCK(hipStreamSynchronize(r.st));
             r.pflush();

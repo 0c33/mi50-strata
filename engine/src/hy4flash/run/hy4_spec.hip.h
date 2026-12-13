@@ -40,10 +40,23 @@ struct SpecStats {
     long plain_mode_iters = 0;
 };
 
-class Spec {
+// Type-erased spec controller interface: hy4_main / hy4_serve hold one of
+// these when --draft is selected at run time.  Spec<DrafterT> below keeps the
+// original DFly2 implementation for the default path (DrafterT = DFly2).
+struct ISpec {
+    virtual ~ISpec() = default;
+    virtual int run(std::vector<int32_t>& tok, int limit, int max_ctx, int eos, int eot,
+                    const std::function<bool(int)>& emit, std::string& finish, std::string& err,
+                    int& made_out, const SampleOpts* samp = nullptr,
+                    std::mt19937_64* rng = nullptr) = 0;
+    virtual void report(FILE* f, double total_ms) const = 0;
+};
+
+template <class DrafterT = DFly2>
+class Spec : public ISpec {
 public:
     Runner& r;
-    DFly2& d;
+    DrafterT& d;
     SpecCfg cfg;
     SpecStats S;
     int V;
@@ -71,7 +84,7 @@ public:
     std::vector<float> h_vlogits;
     std::vector<SparseDist> node_qdist;
 
-    Spec(Runner& rr, DFly2& dd, const SpecCfg& c) : r(rr), d(dd), cfg(c), V(rr.c.vocab) {
+    Spec(Runner& rr, DrafterT& dd, const SpecCfg& c) : r(rr), d(dd), cfg(c), V(rr.c.vocab) {
         for (int b = 0; b < 6; ++b) { cn[b] = 2.0; cy[b] = 2.0 * MID[b]; }
         HCK(hipHostMalloc((void**)&h_arg, 64, hipHostMallocDefault));
         if (cfg.exact) {
@@ -241,7 +254,7 @@ public:
     // Precondition: tok = prompt (all processed), r.logits row 0 = logits of the last prompt position, d.snap_h() done for it, drafter capture on.
     // emit(token) returns false to stop (the token is already counted). Returns the number of processed positions (resident KV prefix of tok).
     int run(std::vector<int32_t>& tok, int limit, int max_ctx, int eos, int eot, const std::function<bool(int)>& emit, std::string& finish, std::string& err, int& made_out,
-            const SampleOpts* samp = nullptr, std::mt19937_64* rng = nullptr) {
+            const SampleOpts* samp = nullptr, std::mt19937_64* rng = nullptr) override {
         int made = 0;
         finish = "length";
         err.clear();
@@ -510,7 +523,7 @@ public:
         return std::min(fwd, (int)tok.size());
     }
 
-    void report(FILE* f, double total_ms) const {
+    void report(FILE* f, double total_ms) const override {
         const long steps = S.spec_iters + S.plain_iters;
         fprintf(f, "[spec] K=%d %s tree=%d early=%.2f: %ld tokens in %ld iterations (%ld spec + %ld plain), %.2f tokens/iteration, total %.0f ms\n", cfg.K, cfg.adaptive ? "adaptive" : "fixed",
                 (int)cfg.tree, cfg.early_cut, S.tokens, steps, S.spec_iters, S.plain_iters, steps ? (double)S.tokens / steps : 0.0, total_ms);
