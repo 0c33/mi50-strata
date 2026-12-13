@@ -1,3 +1,4 @@
+#include "strata/kernels/loop_adapter.hpp"   // opt-in trained loop adapter
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -601,6 +602,9 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 
 struct Options {
     std::string pack = "pack/full";
+    std::string loop_adapter;              ///< --loop-adapter FILE
+    int loop_passes = 0;                   ///< --loop-passes N (default 2)
+    float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = 4096;
@@ -1024,7 +1028,9 @@ void usage() {
     std::fprintf(stderr,
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
-                 "  --pack DIR           the pack directory (default pack/full)\n"
+                 "  --pack DIR           the pack directory (default pack/full)\n"                 "  --loop-adapter FILE  trained recurrent-depth adapter (.safetensors + sibling .json)\n"
+                 "  --loop-passes N      recurrent core passes T (default 2, supports 2..8)\n"
+                 "  --loop-cd-omega F    optional LoopCD-Hidden weight (default 0.0)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -3634,6 +3640,9 @@ int main(int argc, char** argv) {
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
@@ -5288,6 +5297,8 @@ int main(int argc, char** argv) {
     }
 
     strata::core::SessionState ss;
+    // set_cyclic() stores a raw pointer to this vector; it must live until engine_main exits.
+    std::vector<strata::core::Verifier::CycHop> cyc_hops;
     void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
     // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
     // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
@@ -5670,6 +5681,22 @@ int main(int argc, char** argv) {
     // stage's card when mtp_first (they share its weights and draft head, and copy the last stage's rows over as it does).
     // Without this, --batch turns --pipeline-windows off and a request alone loses its overlap (2x RX 6900 XT, IQ3_S, 0.1.45:
     // 75 -> 66.5 tok/s at 32K with "parallel": 2).
+    // --loop-adapter: load and pre-fold the trained adapter before any session/graph allocation.
+    if (!o.loop_adapter.empty()) {
+        if (o.batch > 0) {
+            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega,
+                                                g.n_layers, g.n_embd, g.hc, loop_sum, loop_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                     o.loop_adapter.c_str());
+    }
     const bool pw_with_batch = [] {
         const char* e = std::getenv("STRATA_PW_WITH_BATCH");
         return e != nullptr && e[0] == '1';
@@ -5714,6 +5741,8 @@ int main(int argc, char** argv) {
                         : o.peer_device >= 1 ? "not with --peer-device"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
                         : nullptr;
+        if (strata::kernels::loop_adapter().loaded() && off == nullptr)
+            off = "not with --loop-adapter (the recurrent core visits the stages in turn)";
         if (off != nullptr) {
             std::fprintf(stderr, "strata generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
             o.pipeline_windows = 0;
@@ -5808,6 +5837,10 @@ int main(int argc, char** argv) {
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
         if (!strata::kernels::cvec_replicate(err)) {
+            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
+            return 1;
+        }
+        if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter_replicate(err)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
@@ -11176,6 +11209,20 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill* room_path = nullptr;
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
             room_path = nullptr;
+            if (multi_gpu && !stages.empty()) {   // --loop-adapter, a cut inside the core: the paths read a chunk's visits in turn
+                std::vector<int64_t> sbeg{0};
+                sbeg.insert(sbeg.end(), split_at.begin(), split_at.end());
+                if (strata::kernels::loop_split_cyclic(sbeg)) {
+                    std::vector<strata::prefill::Prefill*> paths{&sp};
+                    for (size_t i = 0; i < stages.size(); ++i) {
+                        GpuStage& st = *stages[i];
+                        st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
+                        paths.push_back(&st.sp);
+                    }
+                    sp.set_stage(0, split_at[0], &stages[0]->sp);
+                    strata::prefill::Prefill::set_cyclic(paths, sbeg, g);
+                }
+            }
             for (size_t i = 0; i < stages.size(); ++i) {
                 GpuStage& st = *stages[i];
                 st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
@@ -11485,7 +11532,14 @@ int main(int argc, char** argv) {
                 return v != nullptr && std::atoi(v) != 0;
             }();
             // --pipeline-windows (#859) runs its own overlapped loop with its own hand-offs: the two do not mix
-            const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0;
+            std::vector<int64_t> stage_begin{0};
+            stage_begin.insert(stage_begin.end(), split_at.begin(), split_at.end());
+            const bool cyc_split = strata::kernels::loop_split_cyclic(stage_begin);
+            if (cyc_split && split_same) {
+                std::fprintf(stderr, "strata serve: a cyclic loop split needs one verifier per stage\n");
+                return 1;
+            }
+            const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0 && !cyc_split;
             if (overlap_asked && o.pipeline_windows > 0)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
                                      "(that loop overlaps the stages itself)\n", o.pipeline_windows);
@@ -11518,6 +11572,41 @@ int main(int argc, char** argv) {
                 split_drive.cache_base[st] = drive.d.cache_base;
                 split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
                 split_drive.pcie_num[st] = pcie_num_of(o.pcie_frac);
+            }
+            size_t cyc_visits = 0;
+            if (cyc_split) {
+                const auto itin = strata::kernels::build_loop_itinerary(g.n_layers, g.qsa_interval, stage_begin);
+                const size_t hbc = (size_t) hrows * (size_t) strata::core::Verifier::cyclic_handoff_floats(g) * sizeof(float);
+                std::vector<float*> cyc_in((size_t) n_stages, nullptr);
+                for (float*& h : cyc_in) {
+                    float* hh = nullptr;
+                    if (cudaHostAlloc((void**) &hh, hbc, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                        cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: the cyclic layer-split hand-off allocation failed\n");
+                        return 1;
+                    }
+                    std::memset(hh, 0, hbc);
+                }
+                std::vector<std::vector<strata::kernels::LoopVisit>> per((size_t) n_stages);
+                std::vector<std::vector<float*>> outs((size_t) n_stages);
+                for (size_t j = 0; j < itin.size(); ++j) {
+                    const int st = itin[j].owner;
+                    cyc_hops.push_back({&stage_ver(st), (int) per[(size_t) st].size()});
+                    per[(size_t) st].push_back(itin[j]);
+                    outs[(size_t) st].push_back(itin[j].head ? nullptr : cyc_in[(size_t) itin[j + 1].owner]);
+                }
+                // STRATA_FN_LOOP_DECODE=0: the trained loop stays on the prompt path (Prefill::set_cyclic),
+                // but decode runs at T=1 so it keeps the stock single-pass throughput.
+                static const bool fn_decode_off = [] {
+                    const char* e = std::getenv("STRATA_FN_LOOP_DECODE");
+                    return e != nullptr && std::atoi(e) == 0;
+                }();
+                if (!fn_decode_off)
+                    for (int st = 0; st < n_stages; ++st)
+                        stage_ver(st).set_cyclic(std::move(per[(size_t) st]), std::move(outs[(size_t) st]),
+                                                 cyc_in[(size_t) st], &cyc_hops);
+                cyc_visits = itin.size();
+                std::fprintf(stderr, "strata serve: cyclic loop split: %zu visits over %d stages\n", cyc_visits, n_stages);
             }
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
